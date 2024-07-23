@@ -7,8 +7,8 @@ use rfsm::fsm_executor::INCLUDE_PATH_ARGUMENT_OPTION;
 use rfsm::test::load_json_config;
 #[cfg(feature = "yaml-config")]
 use rfsm::test::load_yaml_config;
-use rfsm::test::{load_fsm, run_test, TestSpecification, TestUseCase};
-use rfsm::test_tracer::abort_test;
+use rfsm::test::{abort_test, load_fsm, run_test, TestSpecification, TestUseCase};
+#[cfg(feature = "Trace")]
 use rfsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 
 #[tokio::main(flavor = "multi_thread")]
@@ -17,8 +17,11 @@ async fn main() {
     env_logger::init();
 
     let (named_opt, final_args) =
-        rfsm::get_arguments(&[&TRACE_ARGUMENT_OPTION, &INCLUDE_PATH_ARGUMENT_OPTION]);
+        rfsm::get_arguments(&[
+            #[cfg(feature = "Trace")] &TRACE_ARGUMENT_OPTION,
+                &INCLUDE_PATH_ARGUMENT_OPTION]);
 
+    #[cfg(feature = "Trace")]
     let trace = TraceMode::from_arguments(&named_opt);
     let include_paths = fsm_executor::include_path_from_arguments(&named_opt);
 
@@ -87,21 +90,21 @@ async fn main() {
                     test_spec_file = test_spec.file.clone().unwrap();
                     match load_fsm(test_spec_file.as_str(), &include_paths) {
                         Ok(mut fsm) => {
+                            #[cfg(feature = "Trace")]
                             fsm.tracer.enable_trace(trace);
                             println!("Loaded {}", test_spec_file);
                             Some(fsm)
                         }
-                        Err(_err) => {
-                            abort_test(
-                                format!("Failed to load fsm '{}'", test_spec_file).to_string(),
-                            );
-                        }
+                        Err(_err) => abort_test(
+                            format!("Failed to load fsm '{}'", test_spec_file).to_string(),
+                        ),
                     }
                 } else {
                     fsm
                 },
                 specification: test_spec,
                 name: test_spec_file,
+                #[cfg(feature = "Trace")]
                 trace_mode: trace,
                 include_paths: include_paths.clone(),
             };

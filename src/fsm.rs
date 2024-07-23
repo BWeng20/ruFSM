@@ -23,7 +23,8 @@ use std::{println as debug, println as info, println as error};
 use log::{debug, error, info};
 
 use crate::datamodel::{
-    Data, DataStore, Datamodel, NullDatamodel, NULL_DATAMODEL, NULL_DATAMODEL_LC, SCXML_TYPE,
+    Data, DataStore, Datamodel, GlobalDataAccess, NullDatamodel, NULL_DATAMODEL, NULL_DATAMODEL_LC,
+    SCXML_TYPE,
 };
 #[cfg(feature = "ECMAScript")]
 use crate::ecma_script_datamodel::{ECMAScriptDatamodel, ECMA_SCRIPT_LC};
@@ -43,13 +44,22 @@ static PLATFORM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 /// Starts the FSM inside a worker thread.
 ///
 pub fn start_fsm(sm: Box<Fsm>, executor: Box<FsmExecutor>) -> ScxmlSession {
-    start_fsm_with_data(sm, executor, &HashMap::new())
+    start_fsm_with_data(sm, executor, &Vec::new())
 }
 
 pub fn start_fsm_with_data(
+    sm: Box<crate::fsm::Fsm>,
+    executor: Box<FsmExecutor>,
+    data: &Vec<ParamPair>,
+) -> crate::fsm::ScxmlSession {
+    start_fsm_with_data_and_finish_mode(sm, executor, data, FinishMode::DISPOSE)
+}
+
+pub fn start_fsm_with_data_and_finish_mode(
     mut sm: Box<Fsm>,
     executor: Box<FsmExecutor>,
-    data: &HashMap<String, Data>,
+    data: &Vec<ParamPair>,
+    finish_mode: FinishMode,
 ) -> ScxmlSession {
     #![allow(non_snake_case)]
     let externalQueue: BlockingQueue<Box<Event>> = BlockingQueue::new();
@@ -65,19 +75,37 @@ pub fn start_fsm_with_data(
     }
 
     let data_copy = data.clone();
-    let session_id = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let session_id: SessionId = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut session = ScxmlSession::new_without_join_handle(session_id, sender.clone());
 
-    executor.state.lock().unwrap().sessions.insert(
-        session_id,
-        ScxmlSession::new_without_join_handle(session_id, sender.clone()),
-    );
+    match finish_mode {
+        FinishMode::DISPOSE => {}
+        FinishMode::KEEP_CONFIGURATION => {
+            // FSM shall enter the final configuration during exct.
+            let _ = session
+                .global_data
+                .lock()
+                .final_configuration
+                .insert(Vec::new());
+        }
+        FinishMode::NOTHING => {}
+    }
+
+    executor
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert(session_id, session.clone());
+
+    let global_data = session.global_data.clone();
 
     let thread = thread::Builder::new()
         .name("fsm_interpret".to_string())
         .spawn(move || {
             info!("SM starting...");
             {
-                let mut datamodel = create_datamodel(sm.datamodel.as_str(), &vt);
+                let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &vt);
 
                 {
                     let mut global = get_global!(datamodel);
@@ -89,20 +117,15 @@ pub fn start_fsm_with_data(
                 }
 
                 for val in data_copy {
-                    datamodel.set(val.0.as_str(), val.1.clone());
+                    datamodel.set(val.name.as_str(), val.value.clone());
                 }
                 sm.interpret(datamodel.deref_mut());
-                match &mut get_global!(datamodel).executor {
-                    None => {}
-                    Some(executor) => {
-                        executor.remove_session(session_id);
-                    }
-                };
             }
             info!("SM finished");
         });
 
-    ScxmlSession::new(session_id, thread.unwrap(), sender)
+    let _ = session.session_thread.insert(thread.unwrap());
+    session
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -135,6 +158,13 @@ impl<T: Clone + PartialEq> List<T> {
     /// Extension to add an element at the end of the list.
     pub fn push(&mut self, t: T) {
         self.data.push(t);
+    }
+
+    /// Extension to merge the specified list into this list.
+    pub fn push_set(&mut self, l: &OrderedSet<T>) {
+        for i in l.data.iter() {
+            self.data.push((*i).clone());
+        }
     }
 
     /// *W3C says:* Returns the head of the list
@@ -554,6 +584,24 @@ impl EventType {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ParamPair {
+    pub name: String,
+    pub value: Data,
+}
+
+impl ParamPair {
+    pub fn new_moved(name: String, value: Data) -> ParamPair {
+        ParamPair { name, value }
+    }
+    pub fn new(name: &String, value: &Data) -> ParamPair {
+        ParamPair {
+            name: name.clone(),
+            value: value.clone(),
+        }
+    }
+}
+
 /// *W3C says*:
 /// ##The Internal Structure of Events.
 /// Events have an internal structure which is reflected in the _event variable. This variable can be accessed to condition transitions (via boolean expressions in the 'cond' attribute) or to update the data model (via <assign>), etc.
@@ -578,7 +626,7 @@ pub struct Event {
     pub invoke_id: Option<InvokeId>,
 
     /// Name-Value pairs from \<param\> elements.
-    pub param_values: Option<HashMap<String, Data>>,
+    pub param_values: Option<Vec<ParamPair>>,
 
     /// Content from \<content\> element.
     pub content: Option<String>,
@@ -607,7 +655,7 @@ impl Event {
     pub fn new(
         prefix: &str,
         id: &String,
-        data_params: Option<HashMap<String, Data>>,
+        data_params: Option<Vec<ParamPair>>,
         data_content: Option<String>,
     ) -> Event {
         Event {
@@ -925,8 +973,8 @@ impl Debug for Cancel {
 /// #Actual Implementation
 /// In the W3C algorithm the datamodel is simple a global variable.
 /// As the datamodel needs access to other global variables and rust doesn't like
-/// accessing data of parents from inside a member, most global data is moved this
-/// struct that is owned by the datamodel.
+/// accessing data of parents from inside a member, most global data is moved to
+/// this struct that is owned by the datamodel.
 #[allow(non_snake_case)]
 pub struct GlobalData {
     pub executor: Option<Box<FsmExecutor>>,
@@ -948,6 +996,9 @@ pub struct GlobalData {
 
     /// Unique Id of the owning session.
     pub session_id: SessionId,
+
+    /// Will contain after execution the final configuration, if set before.
+    pub final_configuration: Option<Vec<String>>,
 }
 
 impl GlobalData {
@@ -964,6 +1015,7 @@ impl GlobalData {
             caller_invoke_id: None,
             parent_session_id: None,
             session_id: 0,
+            final_configuration: None,
         }
     }
 
@@ -975,21 +1027,37 @@ impl GlobalData {
     }
 }
 
+/// Mode how the executor handles the ScxmlSession
+/// if the FSM is finished.
+#[derive(Debug, Clone)]
+pub enum FinishMode {
+    DISPOSE,
+    KEEP_CONFIGURATION,
+    NOTHING,
+}
+
 /// Represents some external session.
 /// Holds thread-id and channel-sender to the external queue of the session.
-#[derive(Debug)]
 pub struct ScxmlSession {
     pub session_id: SessionId,
     pub session_thread: Option<JoinHandle<()>>,
     pub sender: Sender<Box<Event>>,
+    /// global_data should be access after the FSM is finished to avoid deadlocks.
+    pub global_data: GlobalDataAccess,
 }
 
 impl ScxmlSession {
-    pub fn new(id: SessionId, jh: JoinHandle<()>, sender: Sender<Box<Event>>) -> ScxmlSession {
+    pub fn new(
+        id: SessionId,
+        jh: JoinHandle<()>,
+        sender: Sender<Box<Event>>,
+        global_data: GlobalDataAccess,
+    ) -> ScxmlSession {
         ScxmlSession {
             session_id: id,
             session_thread: Some(jh),
             sender,
+            global_data,
         }
     }
     pub fn new_without_join_handle(id: SessionId, sender: Sender<Box<Event>>) -> ScxmlSession {
@@ -997,6 +1065,7 @@ impl ScxmlSession {
             session_id: id,
             session_thread: None,
             sender,
+            global_data: GlobalDataAccess::new(),
         }
     }
 }
@@ -1007,6 +1076,7 @@ impl Clone for ScxmlSession {
             session_id: self.session_id,
             session_thread: None,
             sender: self.sender.clone(),
+            global_data: self.global_data.clone(),
         }
     }
 
@@ -1038,7 +1108,8 @@ pub struct Fsm {
     /// This state also serve as the "scxml" state element were mentioned.
     pub pseudo_root: StateId,
 
-    /// The only real storage of states, identified by the Id
+    /// The only real storage of states, identified by the Id - the zero based index
+    /// into the vector.
     /// If a state has no declared id, one is generated.
     pub states: Vec<State>,
     pub transitions: TransitionMap,
@@ -1151,13 +1222,13 @@ impl Fsm {
     }
 
     /// Gets a state by id.
-    /// The id MUST exists.
+    /// The id MUST exist.
     pub fn get_state_by_id(&self, state_id: StateId) -> &State {
         self.states.get((state_id - 1) as usize).unwrap()
     }
 
     /// Gets a mutable state by id.
-    /// The id MUST exists.
+    /// The id MUST exist.
     pub fn get_state_by_id_mut(&mut self, state_id: StateId) -> &mut State {
         self.states.get_mut((state_id - 1) as usize).unwrap()
     }
@@ -1190,8 +1261,8 @@ impl Fsm {
     }
 
     fn state_exit_order(&self, s1: &StateId, s2: &StateId) -> std::cmp::Ordering {
-        // Same as Document order
-        self.state_document_order(s1, s2)
+        // Reverse Document order
+        self.state_document_order(s2, s1)
     }
 
     fn transition_document_order(&self, t1: &&Transition, t2: &&Transition) -> std::cmp::Ordering {
@@ -1562,10 +1633,23 @@ impl Fsm {
     /// ```
     #[allow(non_snake_case)]
     fn exitInterpreter(&mut self, datamodel: &mut dyn Datamodel) {
-        let statesToExit = get_global!(datamodel)
-            .configuration
-            .toList()
-            .sort(&|s1, s2| self.state_exit_order(s1, s2));
+        let statesToExit;
+        {
+            let mut global = get_global!(datamodel);
+
+            if global.final_configuration.is_some() {
+                let mut fc = Vec::new();
+                for sid in global.configuration.iterator() {
+                    fc.push(self.get_state_by_id(*sid).name.clone());
+                }
+                let _ = global.final_configuration.insert(fc);
+            }
+
+            statesToExit = global
+                .configuration
+                .toList()
+                .sort(&|s1, s2| self.state_exit_order(s1, s2));
+        }
         for sid in statesToExit.iterator() {
             let mut content: Vec<ExecutableContentId> = Vec::new();
             let mut invokes: Vec<Invoke> = Vec::new();
@@ -1683,7 +1767,7 @@ impl Fsm {
         for sid in atomicStates.iterator() {
             let mut states: List<StateId> = List::new();
             states.push(*sid);
-            states.append_set(&self.getProperAncestors(*sid, 0));
+            states.push_set(&self.getProperAncestors(*sid, 0));
             let mut condT = Vec::new();
             for s in states.iterator() {
                 let state = self.get_state_by_id(*s);
@@ -1950,14 +2034,12 @@ impl Fsm {
                         }));
                     ahistory.put_move(h.id, stateIdList);
                 } else {
-                    ahistory.put(
-                        h.id,
-                        &get_global!(datamodel)
-                            .configuration
-                            .toList()
-                            .filter_by(&|s0| -> bool { self.get_state_by_id(*s0).parent == s.id })
-                            .to_set(),
-                    );
+                    let fl = &get_global!(datamodel)
+                        .configuration
+                        .toList()
+                        .filter_by(&|s0| -> bool { self.get_state_by_id(*s0).parent == s.id })
+                        .to_set();
+                    ahistory.put(h.id, fl);
                 }
             }
         }
@@ -1965,30 +2047,25 @@ impl Fsm {
         get_global!(datamodel).historyValue.put_all(&ahistory);
 
         for sid in statesToExitSorted.iterator() {
-            let mut exe: List<ExecutableContentId> = List::new();
-            {
-                let s = self.get_state_by_id(*sid);
-                #[cfg(feature = "Trace_State")]
-                self.tracer.trace_exit_state(s);
-                exe.push(s.onexit);
-            }
-
-            for content in exe.iterator() {
-                self.executeContent(datamodel, *content);
-            }
-
+            let onExitId;
             let mut invokeList: List<InvokeId> = List::new();
             {
                 let s = self.get_state_by_id(*sid);
+
+                #[cfg(feature = "Trace_State")]
+                self.tracer.trace_exit_state(s);
+
+                onExitId = s.onexit;
                 for inv in s.invoke.iterator() {
                     invokeList.push(inv.invoke_id.clone());
                 }
             }
-
+            if onExitId != 0 {
+                self.executeContent(datamodel, onExitId);
+            }
             for invokeId in invokeList.iterator() {
                 self.cancelInvokeId(invokeId.clone());
             }
-
             get_global!(datamodel).configuration.delete(sid)
         }
         #[cfg(feature = "Trace_Method")]
@@ -2083,11 +2160,8 @@ impl Fsm {
             let mut exe = Vec::new();
             {
                 let state_s: &State = self.get_state_by_id(*s);
-                if state_s.onentry != 0 {
-                    exe.push(state_s.onentry);
-                }
+                exe.push(state_s.onentry);
                 if statesForDefaultEntry.isMember(&s) {
-                    let state_s: &State = self.get_state_by_id(*s);
                     if state_s.initial > 0 {
                         exe.push(self.get_transition_by_id(state_s.initial).content);
                     }
@@ -2110,7 +2184,7 @@ impl Fsm {
                     get_global!(datamodel).running = false;
                 } else {
                     let parentS = self.get_state_by_id(parent);
-                    let mut name_values = HashMap::new();
+                    let mut name_values = Vec::new();
                     let mut content = None;
                     match &state_s.donedata {
                         None => {}
@@ -2478,18 +2552,16 @@ impl Fsm {
                         )
                     }
                 }
-            } else {
-                if self.isParallelState(sid) {
-                    for child in self.getChildStates(sid).iterator() {
-                        if !statesToEnter.some(&|s| self.isDescendant(*s, *child)) {
-                            self.addDescendantStatesToEnter(
-                                datamodel,
-                                *child,
-                                statesToEnter,
-                                statesForDefaultEntry,
-                                defaultHistoryContent,
-                            )
-                        }
+            } else if self.isParallelState(sid) {
+                for child in self.getChildStates(sid).iterator() {
+                    if !statesToEnter.some(&|s| self.isDescendant(*s, *child)) {
+                        self.addDescendantStatesToEnter(
+                            datamodel,
+                            *child,
+                            statesToEnter,
+                            statesForDefaultEntry,
+                            defaultHistoryContent,
+                        )
                     }
                 }
             }
@@ -2863,12 +2935,12 @@ impl Fsm {
             }
             Ok(value) => value,
         };
-        let mut name_values: HashMap<String, Data> = HashMap::new();
+        let mut name_values: Vec<ParamPair> = Vec::new();
         for name in inv.name_list.as_slice() {
             match datamodel.get_by_location(name) {
                 None => {}
                 Some(value) => {
-                    name_values.insert(name.clone(), value.clone());
+                    name_values.push(ParamPair::new(name, &value));
                 }
             }
         }
@@ -2890,9 +2962,7 @@ impl Fsm {
 
         let result = if src.is_empty() {
             match datamodel.evaluate_content(&inv.content) {
-                None => {
-                    Err("No content to execute".to_string())
-                }
+                None => Err("No content to execute".to_string()),
                 Some(content) => {
                     let mut global = get_global!(datamodel);
                     let session_id = global.session_id;
@@ -2906,6 +2976,7 @@ impl Fsm {
                             &name_values,
                             Some(session_id),
                             &invokeId,
+                            FinishMode::DISPOSE,
                             #[cfg(feature = "Trace")]
                             self.tracer.trace_mode(),
                         )
@@ -3239,7 +3310,7 @@ impl Transition {
             cond: None,
             source: 0,
             target: vec![],
-            transition_type: TransitionType::Internal,
+            transition_type: TransitionType::External,
             content: 0,
         }
     }
@@ -3252,13 +3323,14 @@ impl Transition {
 
 pub fn create_datamodel(
     name: &str,
+    global_data: GlobalDataAccess,
     processors: &Vec<Box<dyn EventIOProcessor>>,
 ) -> Box<dyn Datamodel> {
     match name.to_lowercase().as_str() {
         // TODO: use some registration api to handle data models
         #[cfg(feature = "ECMAScript")]
         ECMA_SCRIPT_LC => {
-            let mut ecma = Box::new(ECMAScriptDatamodel::new());
+            let mut ecma = Box::new(ECMAScriptDatamodel::new(global_data));
             for p in processors {
                 for t in p.as_ref().get_types() {
                     ecma.io_processors.insert(t.to_string(), p.get_copy());

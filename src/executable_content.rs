@@ -1,7 +1,6 @@
 //! Implementation of "executable content" elements.\
 //! See [W3C:Executable Content](/doc/W3C_SCXML_2024_07_13/index.html#executable).
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
 #[cfg(test)]
@@ -14,9 +13,7 @@ use log::{info, warn};
 use regex::Regex;
 
 use crate::datamodel::{Datamodel, ToAny, SCXML_EVENT_PROCESSOR};
-use crate::fsm::opt_vec_to_string;
-#[cfg(feature = "BasicHttpEventIOProcessor")]
-use crate::fsm::{vec_to_string, Cancel, ExecutableContentId, Fsm, Parameter, SendParameters};
+use crate::fsm::{opt_vec_to_string, vec_to_string, Cancel, ExecutableContentId, Fsm, Parameter, SendParameters};
 use crate::scxml_event_io_processor::SCXML_TARGET_INTERNAL;
 use crate::{get_global, Event, EventType};
 
@@ -40,9 +37,8 @@ pub trait ExecutableContent: ToAny + Debug + Send {
 
 pub fn get_safe_executable_content_as<T: 'static>(ec: &mut dyn ExecutableContent) -> &mut T {
     let va = ec.as_any();
-    va.downcast_mut::<T>().unwrap_or_else(|| {
-        panic!("Failed to cast executable content")
-    })
+    va.downcast_mut::<T>()
+        .unwrap_or_else(|| panic!("Failed to cast executable content"))
 }
 
 pub fn get_executable_content_as<T: 'static>(ec: &mut dyn ExecutableContent) -> Option<&mut T> {
@@ -263,16 +259,12 @@ impl If {
 
 impl ExecutableContent for If {
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm) {
-        let r =
-            match datamodel.execute_condition(&self.condition) {
-                Ok(r) => {
-                    r
-                }
-                Err(e) => {
-                    warn!("Condition {} can't be evaluated. {}", self.condition, e);
-                    false
-                }
-            };
+        let r = datamodel
+            .execute_condition(&self.condition)
+            .unwrap_or_else(|e| {
+                warn!("Condition {} can't be evaluated. {}", self.condition, e);
+                false
+            });
         if r {
             if self.content != 0 {
                 for e in fsm.executableContent.get(&self.content).unwrap() {
@@ -286,7 +278,6 @@ impl ExecutableContent for If {
                 }
             }
         }
-
     }
 
     fn get_type(&self) -> &str {
@@ -423,8 +414,8 @@ impl ExecutableContent for SendParameters {
             }
         };
 
-        let mut data_map = HashMap::new();
-        datamodel.evaluate_params(&self.params, &mut data_map);
+        let mut data_vec = Vec::new();
+        datamodel.evaluate_params(&self.params, &mut data_vec);
 
         let content = datamodel.evaluate_content(&self.content);
 
@@ -479,20 +470,20 @@ impl ExecutableContent for SendParameters {
                     origin: None,
                     origin_type: None,
                     invoke_id: fsm.caller_invoke_id.clone(),
-                    param_values: if data_map.is_empty() {
+                    param_values: if data_vec.is_empty() {
                         None
                     } else {
-                        Some(data_map.clone())
+                        Some(data_vec.clone())
                     },
                     content,
                 };
 
                 let mut iopc = iop.get_copy();
 
-                info!("schedule {} for {}", event, delay_ms);
+                info!("schedule '{}' for {}", event, delay_ms);
 
                 fsm.schedule(delay_ms, move || {
-                    info!("send {}", event);
+                    info!("send '{}' to '{}'", event, target);
                     let _ignored = iopc.send(&global_clone, &target, event.clone());
                 });
             }

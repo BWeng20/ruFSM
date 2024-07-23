@@ -104,7 +104,7 @@
 | test352.txml.scxml   | OK       |
 | test354.txml.scxml   | OK       |
 | test355.txml.scxml   | OK       |
-| test364.txml.scxml   | _Failed_ |
+| test364.txml.scxml   | OK       |
 | test372.txml.scxml   | OK       |
 | test375.txml.scxml   | OK       |
 | test376.txml.scxml   | OK       |
@@ -119,7 +119,7 @@
 | test403a.txml.scxml  | OK       |
 | test403b.txml.scxml  | OK       |
 | test403c.txml.scxml  | OK       |
-| test404.txml.scxml   | _Failed_ |
+| test404.txml.scxml   | OK       |
 | test405.txml.scxml   | OK       |
 | test406.txml.scxml   | OK       |
 | test407.txml.scxml   | OK       |
@@ -142,7 +142,7 @@
 | test501.txml.scxml   | OK       |
 | test503.txml.scxml   | OK       |
 | test504.txml.scxml   | OK       |
-| test505.txml.scxml   | _Failed_ |
+| test505.txml.scxml   | OK       |
 | test506.txml.scxml   | OK       |
 | test521.txml.scxml   | OK       |
 | test525.txml.scxml   | OK       |
@@ -160,4 +160,4 @@
 | test576.txml.scxml   | OK       |
 | test579.txml.scxml   | OK       |
 | test580.txml.scxml   | OK       |
-__Result__: 157 of 160 tests succeeded
+__Result__: 160 of 160 tests succeeded
