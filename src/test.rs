@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -16,13 +16,18 @@ use serde::Deserialize;
 #[cfg(feature = "yaml-config")]
 use yaml_rust::YamlLoader;
 
+use crate::fsm;
 use crate::fsm::{Event, FinishMode, Fsm};
 use crate::fsm_executor::FsmExecutor;
+#[cfg(feature = "xml")]
+use crate::scxml_reader;
+use crate::serializer::default_protocol_reader::DefaultProtocolReader;
+use crate::serializer::fsm_reader::FsmReader;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
-use crate::{fsm, scxml_reader};
 
 #[cfg_attr(feature = "json-config", derive(Deserialize))]
+#[allow(unused)]
 pub struct EventSpecification {
     /// Mandatory event name to send.
     name: String,
@@ -39,6 +44,7 @@ pub struct EventSpecification {
 }
 
 #[cfg_attr(feature = "json-config", derive(Deserialize))]
+#[allow(unused)]
 pub struct TestSpecification {
     pub file: Option<String>,
     events: Vec<EventSpecification>,
@@ -55,8 +61,25 @@ pub struct TestUseCase {
     pub include_paths: Vec<PathBuf>,
 }
 
-pub fn load_fsm(file_path: &str, include_paths: &Vec<PathBuf>) -> Result<Box<Fsm>, String> {
-    scxml_reader::parse_from_xml_file(Path::new(file_path), include_paths)
+pub fn load_fsm(file_path: &str, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
+    let extension = file_path.rsplit('.').next().unwrap_or_default();
+
+    #[cfg(feature = "xml")]
+    if extension.eq_ignore_ascii_case("scxml") || extension.eq_ignore_ascii_case("xml") {
+        return scxml_reader::parse_from_uri(file_path.to_string(), include_paths);
+    }
+    #[cfg(feature = "serializer")]
+    if extension.eq_ignore_ascii_case("rfsm") {
+        return match File::open(file_path) {
+            Ok(f) => {
+                let protocol = DefaultProtocolReader::new(BufReader::new(f));
+                let mut reader = FsmReader::new(Box::new(protocol));
+                reader.read()
+            }
+            Err(err) => Err(err.to_string()),
+        };
+    }
+    Err(format!("No reader to load '{}'", file_path))
 }
 
 #[cfg(feature = "yaml-config")]
@@ -127,18 +150,21 @@ pub fn run_test(test: TestUseCase) {
     let fsm = test.fsm.unwrap();
 
     let timeout = test.specification.timeout_milliseconds.unwrap_or(0);
-    let final_expected_configuration = test.specification.final_configuration.unwrap_or(Vec::new());
+    let final_expected_configuration = test.specification.final_configuration.unwrap_or_default();
 
-    run_test_manual(
-        &test.name,
-        fsm,
-        &test.include_paths,
-        #[cfg(feature = "Trace")]
-        test.trace_mode,
-        timeout as u64,
-        &final_expected_configuration,
-    );
-    process::exit(0);
+    if !run_test_manual(
+            &test.name,
+            fsm,
+            &test.include_paths,
+            #[cfg(feature = "Trace")]
+            test.trace_mode,
+            timeout as u64,
+            &final_expected_configuration
+        ) {
+        process::exit(-1);
+    } else {
+        process::exit(0);
+    }
 }
 
 pub fn run_test_manual(
@@ -199,9 +225,12 @@ pub fn run_test_manual_with_send(
     }
     let _ = session.session_thread.unwrap().join();
 
-    if watchdog_sender.is_some() {
-        // Inform watchdog
-        disable_watchdog(&watchdog_sender.unwrap());
+    match &watchdog_sender {
+        Some(sender) => {
+            // Inform watchdog
+            disable_watchdog(sender);
+        }
+        None => {}
     }
 
     if expected_final_configuration.is_empty() {
@@ -224,7 +253,7 @@ pub fn run_test_manual_with_send(
                 }
                 Some(final_configuration) => {
                     match verify_final_configuration(
-                        &expected_final_configuration,
+                        expected_final_configuration,
                         final_configuration,
                     ) {
                         Ok(states) => {
@@ -274,7 +303,7 @@ pub fn start_watchdog(test_name: &str, timeout: u64) -> Box<Sender<String>> {
 /// Informs the watchdog that the test has finished.
 ///
 /// + watchdog_sender - the sender-channel to the watchdog.
-pub fn disable_watchdog(watchdog_sender: &Box<Sender<String>>) {
+pub fn disable_watchdog(watchdog_sender: &Sender<String>) {
     match watchdog_sender.send("finished".to_string()) {
         Ok(_) => {}
         Err(err) => {
@@ -289,14 +318,14 @@ pub fn disable_watchdog(watchdog_sender: &Box<Sender<String>>) {
 /// + fsm_config - The final FSM configuration to verify. May contain more than the required states.
 pub fn verify_final_configuration(
     expected_states: &Vec<String>,
-    fsm_config: &Vec<String>,
+    fsm_config: &[String],
 ) -> Result<String, String> {
     for fc_name in expected_states {
         if !fsm_config.contains(fc_name) {
             return Err(fc_name.clone());
         }
     }
-    return Ok(expected_states.join(","));
+    Ok(expected_states.join(","))
 }
 
 /// Aborts the test with 1 exit code.\

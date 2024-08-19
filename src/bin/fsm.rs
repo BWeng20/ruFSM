@@ -3,13 +3,15 @@
 //!    rfsm \<scxml-file\> \[-trace flag\]
 extern crate core;
 
+use log::error;
 use std::io::{stdout, Write};
 use std::{io, process, thread, time};
 
 use rfsm::fsm::{Event, EventType};
-use rfsm::fsm_executor::{FsmExecutor, INCLUDE_PATH_ARGUMENT_OPTION};
+use rfsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "Trace")]
 use rfsm::handle_trace;
+use rfsm::scxml_reader::INCLUDE_PATH_ARGUMENT_OPTION;
 #[cfg(feature = "Trace")]
 use rfsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 
@@ -22,32 +24,42 @@ async fn main() {
     let (named_opt, final_args) = rfsm::get_arguments(&[
         #[cfg(feature = "Trace")]
         &TRACE_ARGUMENT_OPTION,
+        #[cfg(feature = "xml")]
         &INCLUDE_PATH_ARGUMENT_OPTION,
     ]);
 
     #[cfg(feature = "Trace")]
     let trace = TraceMode::from_arguments(&named_opt);
 
-    if final_args.len() < 1 {
+    if final_args.is_empty() {
         println!("Missing argument. Please specify one or more scxml file");
         process::exit(1);
     }
 
     let mut executor = FsmExecutor::new_with_io_processor().await;
+    #[cfg(feature = "xml")]
     executor.set_include_paths_from_arguments(&named_opt);
 
-    let mut session = executor
-        .execute(
-            final_args[0].as_str(),
-            #[cfg(feature = "Trace")]
-            trace,
-        )
-        .unwrap();
+    let mut session;
 
-    for fi in 1..final_args.len() {
+    match executor.execute(
+        final_args[0].as_str(),
+        #[cfg(feature = "Trace")]
+        trace,
+    ) {
+        Ok(s) => {
+            session = s;
+        }
+        Err(err) => {
+            error!("Failed to execute {}: {}", final_args[0], err);
+            process::exit(1);
+        }
+    };
+
+    for fi in &final_args[1..final_args.len()] {
         let _ = executor
             .execute(
-                final_args[fi].as_str(),
+                fi.as_str(),
                 #[cfg(feature = "Trace")]
                 trace,
             )
@@ -76,9 +88,7 @@ async fn main() {
             }
         }
         print!("\nEnter Event >>");
-        match stdout().flush() {
-            _ => {}
-        }
+        let _ = stdout().flush();
         line.clear();
         match stdin.read_line(&mut line) {
             Ok(_s) => {

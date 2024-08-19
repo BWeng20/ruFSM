@@ -12,8 +12,9 @@ use std::println as debug;
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::{mem, str, string::String};
+use std::{env, mem, str, string::String};
 
+use crate::ArgOption;
 #[cfg(feature = "Debug_Reader")]
 #[cfg(not(test))]
 use log::debug;
@@ -24,15 +25,15 @@ use quick_xml::Reader;
 use crate::datamodel::Data;
 use crate::executable_content::{
     get_opt_executable_content_as, get_safe_executable_content_as, parse_duration_to_milliseconds,
-    Assign, ExecutableContent, Expression, ForEach, If, Log, Raise,
+    Assign, Cancel, ExecutableContent, Expression, ForEach, If, Log, Raise, SendParameters,
 };
 use crate::fsm::push_param;
 #[cfg(feature = "Debug_Reader")]
 use crate::fsm::vec_to_string;
 use crate::fsm::{
-    map_history_type, map_transition_type, BindingType, Cancel, DoneData, ExecutableContentId, Fsm,
-    HistoryType, Invoke, Parameter, SendParameters, State, StateId, Transition, TransitionId,
-    TransitionType, ID_COUNTER,
+    map_history_type, map_transition_type, BindingType, DoneData, ExecutableContentId, Fsm,
+    HistoryType, Invoke, Parameter, State, StateId, Transition, TransitionId, TransitionType,
+    ID_COUNTER,
 };
 
 use crate::fsm::CommonContent;
@@ -42,16 +43,37 @@ pub type XReader<'a> = Reader<&'a [u8]>;
 
 static DOC_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
+pub static INCLUDE_PATH_ARGUMENT_OPTION: ArgOption = ArgOption {
+    name: "includePaths",
+    with_value: true,
+    required: false,
+};
+
+pub fn include_path_from_arguments(
+    named_arguments: &HashMap<&'static str, String>,
+) -> Vec<PathBuf> {
+    let mut include_paths = Vec::new();
+    match named_arguments.get(INCLUDE_PATH_ARGUMENT_OPTION.name) {
+        None => {}
+        Some(paths) => {
+            for pa in env::split_paths(&paths) {
+                include_paths.push(pa.to_owned());
+            }
+        }
+    }
+    include_paths
+}
+
 /// *W3C says*:
 /// The top-level wrapper element, which carries version information. The actual state machine consists of its children.
 /// Note that only one of the children is active at any one time. See 3.11 Legal State Configurations and Specifications for details.\
 /// *Attributes:*
 /// + __initial__ A legal state specification. See 3.11 Legal State Configurations and Specifications for details. If not specified, the default initial state is the first child state in document order.
 /// + __name__ Any valid NMTOKEN. The name of this state machine. It is for purely informational purposes.
-/// + __xmlns__   The value MUST be "http://www.w3.org/2005/07/scxml".
-/// + __version__   Decimal, The value MUST be "1.0".
+/// + __xmlns__ The value MUST be "http://www.w3.org/2005/07/scxml".
+/// + __version__ Decimal, The value MUST be "1.0".
 /// + __datamodel__ NMTOKEN, platform-specific, "null", "ecmascript", "xpath" or other platform-defined values.
-/// + __binding__  "early" or "late", default is "early". See 5.3.3 Data Binding for details.
+/// + __binding__ "early" or "late", default is "early". See 5.3.3 Data Binding for details.
 ///
 /// *Children:*
 /// + __state__ A compound or atomic state. Occurs zero or more times. See 3.3 \<state\> for details.
@@ -76,7 +98,7 @@ pub const ATTR_ID: &str = "id";
 ///
 /// *Attributes*:
 /// + __id__  valid id as defined in [XML Schema].The identifier for this state. See 3.14 IDs for details.
-/// + __initial__	The id of the default initial state (or states) for this state. MUST NOT be specified in conjunction with the \<initial\> element. MUST NOT occur in atomic states.
+/// + __initial__ The id of the default initial state (or states) for this state. MUST NOT be specified in conjunction with the \<initial\> element. MUST NOT occur in atomic states.
 ///
 /// *Children*:
 /// + __onentry__ Optional element holding executable content to be run upon entering this state. Occurs 0 or more times.
@@ -129,31 +151,31 @@ pub const TAG_RAISE: &str = "raise";
 /// __\<send\>__ is used to send events and data to external systems, including external SCXML Interpreters, or to raise events in the current SCXML session.
 ///
 /// *Attributes*:
-/// + __event__	A string indicating the name of message being generated. Must not occur with 'eventexpr'. If the type is *http:\/\/www\.w3.org/TR/scxml/#SCXMLEventProcessor*, either
-///             this attribute or 'eventexpr' must be present.
-/// + __eventexpr__	A dynamic alternative to 'event'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat
-///                 the result as if it had been entered as the value of 'event'.
-///                 If the type is "*http:\/\/www\.w3.org/TR/scxml/#SCXMLEventProcessor*", either this attribute or 'event' must be present. Must not occur with 'event'.
-/// + __target__	A valid target URI. The unique identifier of the message target that the platform should send the event to. Must not occur with 'targetexpr'.
-///                 See [6.2.4 The Target of Send](/doc/W3C_SCXML_2024_07_13/index.html#SendTargets) for details.
-///                 See [SCXMLEventProcessor](/doc/W3C_SCXML_2024_07_13/index.html#SCXMLEventProcessor) for details about predefined targets.
-/// + __targetexpr__ An expression evaluating to a valid target URI	A dynamic alternative to 'target'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it
+/// + __event__      A string indicating the name of message being generated. Must not occur with 'eventexpr'. If the type is *http:\/\/www\.w3.org/TR/scxml/#SCXMLEventProcessor*, either
+///                  this attribute or 'eventexpr' must be present.
+/// + __eventexpr__  A dynamic alternative to 'event'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat
+///                  the result as if it had been entered as the value of 'event'.
+///                  If the type is "*http:\/\/www\.w3.org/TR/scxml/#SCXMLEventProcessor*", either this attribute or 'event' must be present. Must not occur with 'event'.
+/// + __target__     A valid target URI. The unique identifier of the message target that the platform should send the event to. Must not occur with 'targetexpr'.
+///                  See [6.2.4 The Target of Send](/doc/W3C_SCXML_2024_07_13/index.html#SendTargets) for details.
+///                  See [SCXMLEventProcessor](/doc/W3C_SCXML_2024_07_13/index.html#SCXMLEventProcessor) for details about predefined targets.
+/// + __targetexpr__ An expression evaluating to a valid target URI A dynamic alternative to 'target'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it
 ///                  had been entered as the value of 'target'. Must not occur with 'target'.
-/// + __type__	    The URI that identifies the transport mechanism for the message. Must not occur with 'typeexpr'.
-///                 See [6.2.5 The Type of Send](/doc/W3C_SCXML_2024_07_13/index.html#SendTypes).
-/// + __typeexpr__	A dynamic alternative to 'type'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it had been
-///                 entered as the value of 'type'. Must not occur with 'type'.
-/// + __id__	Any valid token	A string literal to be used as the identifier for this instance of <send>. Must not occur with 'idlocation'.
+/// + __type__       The URI that identifies the transport mechanism for the message. Must not occur with 'typeexpr'.
+///                  See [6.2.5 The Type of Send](/doc/W3C_SCXML_2024_07_13/index.html#SendTypes).
+/// + __typeexpr__   A dynamic alternative to 'type'. If this attribute is present, the SCXML Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it had been
+///                  entered as the value of 'type'. Must not occur with 'type'.
+/// + __id__         Any valid token A string literal to be used as the identifier for this instance of <send>. Must not occur with 'idlocation'.
 /// + __idlocation__ Any location expression evaluating to a data model location in which a system-generated id can be stored. See below for details. Must not occur with 'id'.
-/// + __delay__	A time designation as defined in CSS2 format (RegExp: "\\d*(\\.\\d+)?(ms|s|m|h|d))").
-///             Indicates how long the processor should wait before dispatching the message.
-///             Must not occur with 'delayexpr' or when the attribute 'target' has the value "_internal".
-/// + __delayexpr__	A value expression which returns a time designation as defined in CSS2 format. A dynamic alternative to 'delay'. If this attribute is present, the SCXML
-///                 Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it had been entered as the value of 'delay'.
-///                 Must not occur with 'delay' or when the attribute 'target' has the value "_internal".
-/// + __namelist__	A space-separated list of one or more data model locations to be included as attribute/value pairs with the message. (The name of the location is the attribute
-///                 and the value stored at the location is the value.).
-///                 Must not be specified in conjunction with \<content\> element.
+/// + __delay__      A time designation as defined in CSS2 format (RegExp: "\\d*(\\.\\d+)?(ms|s|m|h|d))").
+///                  Indicates how long the processor should wait before dispatching the message.
+///                  Must not occur with 'delayexpr' or when the attribute 'target' has the value "_internal".
+/// + __delayexpr__  A value expression which returns a time designation as defined in CSS2 format. A dynamic alternative to 'delay'. If this attribute is present, the SCXML
+///                  Processor must evaluate it when the parent \<send\> element is evaluated and treat the result as if it had been entered as the value of 'delay'.
+///                  Must not occur with 'delay' or when the attribute 'target' has the value "_internal".
+/// + __namelist__   A space-separated list of one or more data model locations to be included as attribute/value pairs with the message. (The name of the location is the attribute
+///                  and the value stored at the location is the value.).
+///                  Must not be specified in conjunction with \<content\> element.
 ///
 /// *Children*
 /// + __param__ The SCXML Processor must evaluate this element when the parent \<send\> element is evaluated and pass the resulting data to the external service when the message
@@ -265,7 +287,7 @@ impl ReaderState {
     /// Process a XML file.
     /// For technical reasons (to handle user content) the file is read in a temporary buffer.
     fn process_file(&mut self, file: &Path) -> Result<&str, String> {
-        self.file = file.to_owned();
+        self.file.clone_from(&file.to_path_buf());
         match File::open(self.file.clone()) {
             Ok(mut f) => {
                 self.content.clear();
@@ -360,7 +382,7 @@ impl ReaderState {
     fn parse_state_specification(&mut self, target_name: &str, targets: &mut Vec<StateId>) {
         target_name
             .split_ascii_whitespace()
-            .for_each(|target| targets.push(self.get_or_create_state(&target.to_string(), false)));
+            .for_each(|target| targets.push(self.get_or_create_state(target, false)));
     }
 
     fn parse_boolean(&mut self, value: &Option<&String>, default: bool) -> bool {
@@ -376,7 +398,7 @@ impl ReaderState {
 
     fn get_current_state(&mut self) -> &mut State {
         let id = self.current.current_state;
-        if id <= 0 {
+        if id == 0 {
             panic!("Internal error: Current State is unknown");
         }
         self.get_state_by_id_mut(id)
@@ -384,7 +406,7 @@ impl ReaderState {
 
     fn get_current_transition(&mut self) -> &mut Transition {
         let id = self.current.current_transition;
-        if id <= 0 {
+        if id == 0 {
             panic!("Internal error: Current Transition is unknown");
         }
         self.fsm.get_transition_by_id_mut(id)
@@ -497,13 +519,7 @@ impl ReaderState {
     fn get_parent_tag(&self) -> &str {
         let mut r = "";
         if !self.stack.is_empty() {
-            r = self
-                .stack
-                .get(self.stack.len() - 1)
-                .as_ref()
-                .unwrap()
-                .current_tag
-                .as_str();
+            r = self.stack.last().as_ref().unwrap().current_tag.as_str();
         }
         r
     }
@@ -513,7 +529,7 @@ impl ReaderState {
         if !allowed_parents.contains(&parent_tag) {
             let mut allowed_parents_s = "".to_string();
             let len = allowed_parents.len();
-            for i in 0..allowed_parents.len() {
+            for (i, ai) in allowed_parents.iter().enumerate() {
                 allowed_parents_s += format!(
                     "{}<{}>",
                     if i > 0 {
@@ -525,7 +541,7 @@ impl ReaderState {
                     } else {
                         ""
                     },
-                    allowed_parents[i]
+                    ai
                 )
                 .as_str();
             }
@@ -537,7 +553,7 @@ impl ReaderState {
         parent_tag
     }
 
-    fn get_or_create_state(&mut self, name: &String, parallel: bool) -> StateId {
+    fn get_or_create_state(&mut self, name: &str, parallel: bool) -> StateId {
         let m = self.fsm.statesNames.get(name).cloned();
         match m {
             None => {
@@ -568,11 +584,10 @@ impl ReaderState {
         parallel: bool,
         parent: StateId,
     ) -> StateId {
-        let sname: String;
-        match attr.get(ATTR_ID) {
-            None => sname = self.generate_name(),
-            Some(id) => sname = id.clone(),
-        }
+        let sname = match attr.get(ATTR_ID) {
+            None => self.generate_name(),
+            Some(id) => id.clone(),
+        };
         let id = self.get_or_create_state(&sname, parallel);
 
         let initial;
@@ -677,7 +692,7 @@ impl ReaderState {
 
     fn read_from_relative_path(&mut self, path: &str) -> Result<String, String> {
         let file_src = self.get_resolved_path(path)?;
-        self.file = file_src.clone();
+        self.file.clone_from(&file_src);
         match File::open(file_src.clone()) {
             Ok(mut file) => {
                 let mut buf = String::with_capacity(file.metadata().unwrap().len() as usize);
@@ -688,8 +703,7 @@ impl ReaderState {
             }
             Err(e) => Err(format!(
                 "Failed to load relative path {:?}: {}",
-                file_src,
-                e.to_string()
+                file_src, e
             )),
         }
     }
@@ -744,8 +758,7 @@ impl ReaderState {
     // A new "state" element started
     fn start_state(&mut self, attr: &AttributeMap) -> StateId {
         self.verify_parent_tag(TAG_STATE, &[TAG_SCXML, TAG_STATE, TAG_PARALLEL]);
-        let sid =
-            self.get_or_create_state_with_attributes(&attr, false, self.current.current_state);
+        let sid = self.get_or_create_state_with_attributes(attr, false, self.current.current_state);
         self.current.current_state = sid;
         sid
     }
@@ -835,41 +848,36 @@ impl ReaderState {
             .to_string();
         let mut invoke = Invoke::new();
 
-        let type_opt = attr.get(ATTR_TYPE);
-        if type_opt.is_some() {
-            invoke.type_name = type_opt.unwrap().clone();
+        if let Some(type_opt) = attr.get(ATTR_TYPE) {
+            invoke.type_name.clone_from(type_opt);
         }
-        let typeexpr = attr.get(ATTR_TYPEEXPR);
-        if typeexpr.is_some() {
-            invoke.type_expr = typeexpr.unwrap().clone();
+        if let Some(typeexpr) = attr.get(ATTR_TYPEEXPR) {
+            invoke.type_expr.clone_from(typeexpr);
         }
 
         // W3c: Must not occur with the 'srcexpr' attribute or the <content> element.
-        let src = attr.get(ATTR_SRC);
-        if src.is_some() {
-            invoke.src = src.unwrap().clone();
+        if let Some(src) = attr.get(ATTR_SRC) {
+            invoke.src.clone_from(src);
         }
-        let srcexpr = attr.get(ATTR_SRCEXPR);
-        if srcexpr.is_some() {
-            invoke.src_expr = srcexpr.unwrap().clone();
+        if let Some(srcexpr) = attr.get(ATTR_SRCEXPR) {
+            invoke.src_expr.clone_from(srcexpr);
         }
 
         // TODO--
-        let id = attr.get(ATTR_ID);
-        if id.is_some() {
-            invoke.invoke_id = id.unwrap().clone();
+        if let Some(id) = attr.get(ATTR_ID) {
+            invoke.invoke_id.clone_from(id);
         }
 
-        invoke.parent_state_name = self.get_current_state().name.clone();
+        invoke
+            .parent_state_name
+            .clone_from(&self.get_current_state().name);
 
-        let idlocation = attr.get(ATTR_IDLOCATION);
-        if idlocation.is_some() {
-            invoke.external_id_location = idlocation.unwrap().clone();
+        if let Some(idlocation) = attr.get(ATTR_IDLOCATION) {
+            invoke.external_id_location.clone_from(idlocation);
         }
 
-        let namelist = attr.get(ATTR_NAMELIST);
-        if namelist.is_some() {
-            self.parse_location_expressions(namelist.unwrap(), &mut invoke.name_list);
+        if let Some(name_list) = attr.get(ATTR_NAMELIST) {
+            self.parse_location_expressions(name_list, &mut invoke.name_list);
         }
         invoke.autoforward = self.parse_boolean(&attr.get(ATTR_AUTOFORWARD), false);
 
@@ -1023,13 +1031,12 @@ impl ReaderState {
 
         let ec_id = self.current_executable_content;
         let mut fe = ForEach::new();
-        fe.array = Self::get_required_attr(TAG_FOR_EACH, ATTR_ARRAY, attr).clone();
-        fe.item = Self::get_required_attr(TAG_FOR_EACH, ATTR_ITEM, attr).clone();
-        match attr.get(ATTR_INDEX) {
-            Some(index) => {
-                fe.index = index.clone();
-            }
-            None => {}
+        fe.array
+            .clone_from(Self::get_required_attr(TAG_FOR_EACH, ATTR_ARRAY, attr));
+        fe.item
+            .clone_from(Self::get_required_attr(TAG_FOR_EACH, ATTR_ITEM, attr));
+        if let Some(index) = attr.get(ATTR_INDEX) {
+            fe.index.clone_from(index);
         }
         self.add_executable_content(Box::new(fe));
         let content_id = self.start_executable_content_region(true, TAG_FOR_EACH);
@@ -1069,16 +1076,16 @@ impl ReaderState {
 
         let mut cancel = Cancel::new();
 
-        if sendid.is_some() {
+        if let Some(sendid_value) = sendid {
             if sendidexpr.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_CANCEL, ATTR_SENDID, ATTR_SENDIDEXPR
                 );
             }
-            cancel.send_id = sendid.unwrap().clone();
-        } else if sendidexpr.is_some() {
-            cancel.send_id_expr = sendidexpr.unwrap().clone();
+            cancel.send_id.clone_from(sendid_value);
+        } else if let Some(sendidexpr_value) = sendidexpr {
+            cancel.send_id_expr.clone_from(sendidexpr_value);
         } else {
             panic!(
                 "{}: attribute {} or {} must be given",
@@ -1250,71 +1257,71 @@ impl ReaderState {
         let event = attr.get(ATTR_EVENT);
         let eventexpr = attr.get(ATTR_EVENTEXPR);
 
-        if event.is_some() {
+        if let Some(event_value) = event {
             if eventexpr.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_SEND, ATTR_EVENT, ATTR_EVENTEXPR
                 );
             }
-            send_params.event = event.unwrap().clone();
-        } else if eventexpr.is_some() {
-            send_params.event_expr = eventexpr.unwrap().clone();
+            send_params.event.clone_from(event_value);
+        } else if let Some(eventexpr_value) = eventexpr {
+            send_params.event_expr.clone_from(eventexpr_value);
         }
 
         let target = attr.get(ATTR_TARGET);
         let targetexpr = attr.get(ATTR_TARGETEXPR);
-        if target.is_some() {
+        if let Some(target_val) = target {
             if targetexpr.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_SEND, ATTR_TARGET, ATTR_TARGETEXPR
                 );
             }
-            send_params.target = target.unwrap().clone();
-        } else if targetexpr.is_some() {
-            send_params.target_expr = targetexpr.unwrap().clone();
+            send_params.target.clone_from(target_val);
+        } else if let Some(targetexpr_value) = targetexpr {
+            send_params.target_expr.clone_from(targetexpr_value);
         }
 
         let type_attr = attr.get(ATTR_TYPE);
         let typeexpr = attr.get(ATTR_TYPEEXPR);
-        if type_attr.is_some() {
+        if let Some(type_attr_value) = type_attr {
             if typeexpr.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_SEND, ATTR_TYPE, ATTR_TYPEEXPR
                 );
             }
-            send_params.type_value = type_attr.unwrap().clone();
-        } else if typeexpr.is_some() {
-            send_params.type_expr = typeexpr.unwrap().clone();
+            send_params.type_value.clone_from(type_attr_value);
+        } else if let Some(typeexpr_value) = typeexpr {
+            send_params.type_expr.clone_from(typeexpr_value);
         }
 
         let id = attr.get(ATTR_ID);
         let idlocation = attr.get(ATTR_IDLOCATION);
-        if id.is_some() {
+        if let Some(id_value) = id {
             if idlocation.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_SEND, ATTR_ID, ATTR_IDLOCATION
                 );
             }
-            send_params.name = id.unwrap().clone();
-        } else if idlocation.is_some() {
-            send_params.name_location = idlocation.unwrap().clone();
+            send_params.name.clone_from(id_value);
+        } else if let Some(idlocation_value) = idlocation {
+            send_params.name_location.clone_from(idlocation_value);
         }
 
         let delay_attr = attr.get(ATTR_DELAY);
         let delay_expr_attr = attr.get(ATTR_DELAYEXPR);
 
-        if delay_expr_attr.is_some() {
+        if let Some(delay_expr_attr_value) = delay_expr_attr {
             if delay_attr.is_some() {
                 panic!(
                     "{}: attributes {} and {} must not occur both",
                     TAG_SEND, ATTR_DELAY, ATTR_DELAYEXPR
                 );
             }
-            send_params.delay_expr = delay_expr_attr.unwrap().clone();
+            send_params.delay_expr.clone_from(delay_expr_attr_value);
         } else if delay_attr.is_some() {
             if (!delay_attr.unwrap().is_empty())
                 && type_attr.is_some()
@@ -1341,9 +1348,8 @@ impl ReaderState {
             }
         }
 
-        let name_list = attr.get(ATTR_NAMELIST);
-        if name_list.is_some() {
-            send_params.name_list = name_list.unwrap().clone();
+        if let Some(name_list_value) = attr.get(ATTR_NAMELIST) {
+            self.parse_location_expressions(name_list_value, &mut send_params.name_list);
         }
         self.add_executable_content(Box::new(send_params));
     }
@@ -1352,22 +1358,21 @@ impl ReaderState {
     fn read_content(&mut self, tag: &str, reader: &mut XReader) -> String {
         let start = BytesStart::new(tag.to_string());
         let end = start.to_end().into_owned();
-        let content;
 
         let mut buf = Vec::new();
-        match reader.read_to_end_into(end.name(), &mut buf) {
+        let content = match reader.read_to_end_into(end.name(), &mut buf) {
             Ok(span) => {
-                content = self.content[(span.start as usize)..(span.end as usize)]
+                let r = self.content[(span.start as usize)..(span.end as usize)]
                     .trim()
                     .to_string();
                 #[cfg(feature = "Debug_Reader")]
-
-                debug!("{} content {} - {}: {}", tag, span.start, span.end, content);
+                debug!("{} content {} - {}: {}", tag, span.start, span.end, r);
+                r
             }
             Err(e) => {
                 panic!("XML invalid. {}", e);
             }
-        }
+        };
         // Remove element from stack
         self.pop();
 
@@ -1402,10 +1407,7 @@ impl ReaderState {
                     Some(dd) => {
                         dd.content = Some(CommonContent {
                             content,
-                            content_expr: match expr {
-                                None => None,
-                                Some(_) => Some(expr.unwrap().to_string()),
-                            },
+                            content_expr: expr.map(|x| x.to_string()),
                         });
                     }
                     None => {
@@ -1418,10 +1420,7 @@ impl ReaderState {
                 let invoke = state.invoke.last_mut();
                 invoke.content = Some(CommonContent {
                     content,
-                    content_expr: match expr {
-                        Some(expr) => Some(expr.to_string()),
-                        None => None,
-                    },
+                    content_expr: expr.map(|x| x.to_string()),
                 });
             }
             TAG_SEND => {
@@ -1431,10 +1430,7 @@ impl ReaderState {
                     let send = get_safe_executable_content_as::<SendParameters>(ec.unwrap());
                     if expr.is_some() || content.is_some() {
                         send.content = Some(CommonContent {
-                            content_expr: match expr {
-                                None => None,
-                                Some(v) => Some(v.clone()),
-                            },
+                            content_expr: Option::map(expr, |v| v.clone()),
                             content,
                         });
                     }
@@ -1456,20 +1452,22 @@ impl ReaderState {
 
         let mut param = Parameter::new();
 
-        param.name = Self::get_required_attr(TAG_PARAM, ATTR_NAME, attr).clone();
+        param
+            .name
+            .clone_from(Self::get_required_attr(TAG_PARAM, ATTR_NAME, attr));
         let expr = attr.get(ATTR_EXPR);
-        if expr.is_some() {
-            param.expr = expr.unwrap().clone();
+        if let Some(expr_value) = expr {
+            param.expr.clone_from(expr_value);
         }
         let location = attr.get(ATTR_LOCATION);
-        if location.is_some() {
+        if let Some(location_value) = location {
             if expr.is_some() {
                 panic!(
                     "{} shall have only {} or {}, but not both.",
                     TAG_PARAM, ATTR_LOCATION, ATTR_EXPR
                 );
             }
-            param.location = location.unwrap().clone();
+            param.location.clone_from(location_value);
         }
 
         match parent_tag.as_str() {
@@ -1517,8 +1515,8 @@ impl ReaderState {
         );
         let label = attr.get(ATTR_LABEL);
         let expr = attr.get(ATTR_EXPR);
-        if expr.is_some() {
-            self.add_executable_content(Box::new(Log::new(&label, expr.unwrap().as_str())));
+        if let Some(exprs) = expr {
+            self.add_executable_content(Box::new(Log::new(&label, exprs.as_str())));
         }
     }
 
@@ -1536,11 +1534,13 @@ impl ReaderState {
         );
 
         let mut assign = Assign::new();
-        assign.location = Self::get_required_attr(TAG_ASSIGN, ATTR_LOCATION, attr).clone();
+        assign
+            .location
+            .clone_from(Self::get_required_attr(TAG_ASSIGN, ATTR_LOCATION, attr));
 
         let expr = attr.get(ATTR_EXPR);
-        if expr.is_some() {
-            assign.expr = expr.unwrap().clone();
+        if let Some(expr_value) = expr {
+            assign.expr.clone_from(expr_value);
         }
 
         let assign_text = if has_content {
@@ -1574,7 +1574,9 @@ impl ReaderState {
         );
 
         let mut raise = Raise::new();
-        raise.event = Self::get_required_attr(TAG_RAISE, ATTR_EVENT, attr).clone();
+        raise
+            .event
+            .clone_from(Self::get_required_attr(TAG_RAISE, ATTR_EVENT, attr));
 
         self.add_executable_content(Box::new(raise));
     }
@@ -1586,7 +1588,7 @@ impl ReaderState {
         self.in_scxml = true;
         match attr.get(ATTR_NAME) {
             Some(n) => {
-                self.fsm.name = n.clone();
+                self.fsm.name.clone_from(n);
             }
             None => {
                 // @TODO: Filename?
@@ -1612,13 +1614,12 @@ impl ReaderState {
             }
         }
         let version = attr.get(TAG_VERSION);
-        if version.is_some() {
-            self.fsm.version = version.unwrap().clone();
+        if let Some(version_value) = version {
+            self.fsm.version.clone_from(version_value);
             #[cfg(feature = "Debug_Reader")]
-
-            debug!(" scxml.version = {}", version.unwrap());
+            debug!(" scxml.version = {}", version_value);
         }
-        self.fsm.pseudo_root = self.get_or_create_state_with_attributes(&attr, false, 0);
+        self.fsm.pseudo_root = self.get_or_create_state_with_attributes(attr, false, 0);
         self.current.current_state = self.fsm.pseudo_root;
         self.start_executable_content_region(false, TAG_SCXML);
     }
@@ -1657,10 +1658,9 @@ impl ReaderState {
         self.push(name);
 
         #[cfg(feature = "Debug_Reader")]
-
         debug!("Start Element {}", name);
 
-        let attr = &decode_attributes(&reader, &mut e.attributes());
+        let attr = &decode_attributes(reader, &mut e.attributes());
 
         match name {
             TAG_INCLUDE => {
@@ -1763,7 +1763,7 @@ impl ReaderState {
             let parent = self.file.parent();
             match parent {
                 Some(parent_path) => {
-                    let pp = parent_path.join(&src);
+                    let pp = parent_path.join(src);
                     pp.to_owned()
                 }
                 None => src.to_owned(),
@@ -1773,7 +1773,7 @@ impl ReaderState {
             return Ok(to_current);
         } else {
             for ip in &self.include_paths {
-                let rp = ip.join(&src);
+                let rp = ip.join(src);
                 if rp.exists() {
                     return Ok(rp);
                 }
@@ -1892,10 +1892,10 @@ fn decode_attributes(reader: &XReader, attr: &mut Attributes) -> AttributeMap {
 }
 
 /// Read and parse the FSM from an XML file
-pub fn parse_from_xml_file(file: &Path, include_paths: &Vec<PathBuf>) -> Result<Box<Fsm>, String> {
+pub fn parse_from_xml_file(file: &Path, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
-    rs.include_paths = include_paths.clone();
-    let r = rs.process_file(&file);
+    rs.include_paths = Vec::from(include_paths);
+    let r = rs.process_file(file);
     match r {
         Ok(_m) => Ok(rs.fsm),
         Err(e) => Err(e),
@@ -1903,9 +1903,9 @@ pub fn parse_from_xml_file(file: &Path, include_paths: &Vec<PathBuf>) -> Result<
 }
 
 /// Read and parse the FSM from an URI
-pub fn parse_from_uri(uri: String, include_paths: &Vec<PathBuf>) -> Result<Box<Fsm>, String> {
+pub fn parse_from_uri(uri: String, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
-    rs.include_paths = include_paths.clone();
+    rs.include_paths = Vec::from(include_paths);
     match rs.read_from_uri(&uri) {
         Ok(source) => {
             rs.content = source;
@@ -1933,10 +1933,10 @@ pub fn parse_from_xml(xml: String) -> Result<Box<Fsm>, String> {
 /// Reads the FSM from a XML String
 pub fn parse_from_xml_with_includes(
     xml: String,
-    include_paths: &Vec<PathBuf>,
+    include_paths: &[PathBuf],
 ) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
-    rs.include_paths = include_paths.clone();
+    rs.include_paths = Vec::from(include_paths);
     rs.content = xml;
     let r = rs.process();
     match r {
@@ -1973,7 +1973,7 @@ mod tests {
     <transition><script src='xml/example/script.js'></script></transition></state></scxml>"
                 .to_string(),
         );
-        assert_eq!(r.is_ok(), true);
+        assert!(r.is_ok());
 
         let fsm = r.unwrap();
 
@@ -1989,7 +1989,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(b, true);
+        assert!(b);
     }
 
     #[test]

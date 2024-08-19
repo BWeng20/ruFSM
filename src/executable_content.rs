@@ -13,36 +13,50 @@ use log::{info, warn};
 use regex::Regex;
 
 use crate::datamodel::{Datamodel, ToAny, SCXML_EVENT_PROCESSOR};
-use crate::fsm::{opt_vec_to_string, vec_to_string, Cancel, ExecutableContentId, Fsm, Parameter, SendParameters};
+use crate::fsm::{
+    opt_vec_to_string, vec_to_string, CommonContent, ExecutableContentId, Fsm, Parameter,
+};
 use crate::scxml_event_io_processor::SCXML_TARGET_INTERNAL;
 use crate::{get_global, Event, EventType};
 
 pub const TARGET_SCXML_EVENT_PROCESSOR: &str = "http://www.w3.org/TR/scxml/#SCXMLEventProcessor";
 
-pub const TYPE_IF: &str = "if";
-pub const TYPE_EXPRESSION: &str = "expression";
-pub const TYPE_SCRIPT: &str = "script";
-pub const TYPE_LOG: &str = "log";
-pub const TYPE_FOREACH: &str = "foreach";
-pub const TYPE_SEND: &str = "send";
-pub const TYPE_RAISE: &str = "raise";
-pub const TYPE_CANCEL: &str = "cancel";
-pub const TYPE_ASSIGN: &str = "assign";
+pub const TYPE_IF: u8 = 0;
+pub const TYPE_EXPRESSION: u8 = 1;
+pub const TYPE_SCRIPT: u8 = 2;
+pub const TYPE_LOG: u8 = 3;
+pub const TYPE_FOREACH: u8 = 4;
+pub const TYPE_SEND: u8 = 5;
+pub const TYPE_RAISE: u8 = 6;
+pub const TYPE_CANCEL: u8 = 7;
+pub const TYPE_ASSIGN: u8 = 8;
+
+pub const TYPE_NAMES: [&str; 9] = [
+    "if",
+    "expression",
+    "script",
+    "log",
+    "foreach",
+    "send",
+    "raise",
+    "cancel",
+    "assign",
+];
 
 pub trait ExecutableContent: ToAny + Debug + Send {
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm);
-    fn get_type(&self) -> &str;
+    fn get_type(&self) -> u8;
     fn trace(&self, tracer: &mut dyn ExecutableContentTracer, fsm: &Fsm);
 }
 
 pub fn get_safe_executable_content_as<T: 'static>(ec: &mut dyn ExecutableContent) -> &mut T {
-    let va = ec.as_any();
+    let va = ec.as_any_mut();
     va.downcast_mut::<T>()
         .unwrap_or_else(|| panic!("Failed to cast executable content"))
 }
 
 pub fn get_executable_content_as<T: 'static>(ec: &mut dyn ExecutableContent) -> Option<&mut T> {
-    let va = ec.as_any();
+    let va = ec.as_any_mut();
     match va.downcast_mut::<T>() {
         Some(v) => Some(v),
         None => None,
@@ -63,30 +77,110 @@ pub trait ExecutableContentTracer {
     fn print_sub_content(&mut self, name: &str, fsm: &Fsm, content: ExecutableContentId);
 }
 
-#[derive(Debug)]
+#[derive(Default)]
+pub struct Cancel {
+    pub send_id: String,
+    pub send_id_expr: String,
+}
+
+/// Holds all parameters of a \<send\> call.
+#[derive(Default)]
+pub struct SendParameters {
+    /// SCXML \<send\> attribute 'idlocation'
+    pub name_location: String,
+    /// SCXML \<send\> attribute 'id'.
+    pub name: String,
+    /// SCXML \<send\> attribute 'event'.
+    pub event: String,
+    /// SCXML \<send\> attribute 'eventexpr'.
+    pub event_expr: String,
+    /// SCXML \<send\> attribute 'target'.
+    pub target: String,
+    /// SCXML \<send\> attribute 'targetexpr'.
+    pub target_expr: String,
+    /// SCXML \<send\> attribute 'type'.
+    pub type_value: String,
+    /// SCXML \<send\> attribute 'typeexpr'.
+    pub type_expr: String,
+    /// SCXML \<send\> attribute 'delay' in milliseconds.
+    pub delay_ms: u64,
+    /// SCXML \<send\> attribute 'delayexpr'.
+    pub delay_expr: String,
+    /// SCXML \<send\> attribute 'namelist'. Must not be specified in conjunction with 'content'.
+    pub name_list: Vec<String>,
+    /// \<param\> children
+    pub params: Option<Vec<Parameter>>,
+    pub content: Option<CommonContent>,
+}
+
+impl SendParameters {
+    pub fn new() -> SendParameters {
+        SendParameters {
+            name_location: "".to_string(),
+            name: "".to_string(),
+            event: "".to_string(),
+            event_expr: "".to_string(),
+            target: "".to_string(),
+            target_expr: "".to_string(),
+            type_value: "".to_string(),
+            type_expr: "".to_string(),
+            delay_ms: 0,
+            delay_expr: "".to_string(),
+            name_list: Vec::new(),
+            params: None,
+            content: None,
+        }
+    }
+}
+
+impl Debug for SendParameters {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Send").field("name", &self.name).finish()
+    }
+}
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel {
+            send_id: String::new(),
+            send_id_expr: String::new(),
+        }
+    }
+}
+
+impl Debug for Cancel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cancel")
+            .field("send_id", &self.send_id)
+            .field("send_id_expr", &self.send_id_expr)
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Script {
     pub content: Vec<ExecutableContentId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Expression {
     pub content: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Log {
     pub label: String,
     pub expression: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct If {
     pub condition: String,
     pub content: ExecutableContentId,
     pub else_content: ExecutableContentId,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ForEach {
     pub array: String,
     pub item: String,
@@ -103,10 +197,12 @@ pub struct ForEach {
 /// generated by \<raise\> will not be processed until ec1 and ec2 have finished execution and e1 has been
 /// processed.
 ///
+#[derive(Default)]
 pub struct Raise {
     pub event: String,
 }
 
+#[derive(Default)]
 pub struct Assign {
     pub location: String,
     pub expr: String,
@@ -132,10 +228,10 @@ impl Debug for Assign {
 
 impl ExecutableContent for Assign {
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) {
-        datamodel.assign(&self.location.as_str(), &self.expr);
+        datamodel.assign(&self.location, &self.expr);
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_ASSIGN
     }
 
@@ -165,7 +261,7 @@ impl ExecutableContent for Raise {
         get_global!(datamodel).enqueue_internal(event);
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_RAISE
     }
 
@@ -185,11 +281,11 @@ impl Script {
 impl ExecutableContent for Script {
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm) {
         for s in &self.content {
-            let _l = datamodel.executeContent(fsm, *s);
+            datamodel.executeContent(fsm, *s);
         }
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_SCRIPT
     }
 
@@ -212,7 +308,7 @@ impl ExecutableContent for Expression {
         let _l = datamodel.execute(&self.content);
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_EXPRESSION
     }
 
@@ -232,13 +328,15 @@ impl Log {
 
 impl ExecutableContent for Log {
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) {
-        let l = datamodel.execute(&self.expression);
-        if l.is_some() {
-            datamodel.log(&l.unwrap());
+        match &datamodel.execute(&self.expression) {
+            Some(msg) => {
+                datamodel.log(msg);
+            }
+            None => {}
         }
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_LOG
     }
 
@@ -248,9 +346,9 @@ impl ExecutableContent for Log {
 }
 
 impl If {
-    pub fn new(condition: &String) -> If {
+    pub fn new(condition: &str) -> If {
         If {
-            condition: condition.clone(),
+            condition: condition.to_string(),
             content: 0,
             else_content: 0,
         }
@@ -271,16 +369,14 @@ impl ExecutableContent for If {
                     e.execute(datamodel, fsm);
                 }
             }
-        } else {
-            if self.else_content != 0 {
-                for e in fsm.executableContent.get(&self.else_content).unwrap() {
-                    e.execute(datamodel, fsm);
-                }
+        } else if self.else_content != 0 {
+            for e in fsm.executableContent.get(&self.else_content).unwrap() {
+                e.execute(datamodel, fsm);
             }
         }
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_IF
     }
 
@@ -320,7 +416,7 @@ impl ExecutableContent for ForEach {
         });
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_FOREACH
     }
 
@@ -362,7 +458,7 @@ impl ExecutableContent for Cancel {
         todo!()
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_CANCEL
     }
 
@@ -384,23 +480,25 @@ impl ExecutableContent for SendParameters {
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm) {
         let global_clone = datamodel.global().clone();
 
-        let target =
-            match datamodel.get_expression_alternative_value(&self.target, &self.target_expr) {
-                Ok(value) => value,
-                Err(_) => {
-                    // Error -> abort
-                    return;
-                }
-            };
+        let target = match datamodel
+            .get_expression_alternative_value(self.target.as_str(), self.target_expr.as_str())
+        {
+            Ok(value) => value,
+            Err(_) => {
+                // Error -> abort
+                return;
+            }
+        };
 
-        let event_name =
-            match datamodel.get_expression_alternative_value(&self.event, &self.event_expr) {
-                Ok(value) => value,
-                Err(_) => {
-                    // Error -> abort
-                    return;
-                }
-            };
+        let event_name = match datamodel
+            .get_expression_alternative_value(self.event.as_str(), self.event_expr.as_str())
+        {
+            Ok(value) => value,
+            Err(_) => {
+                // Error -> abort
+                return;
+            }
+        };
 
         let send_id = if self.name_location.is_empty() {
             self.name.clone()
@@ -444,8 +542,8 @@ impl ExecutableContent for SendParameters {
             datamodel.internal_error_execution();
             return;
         }
-        let type_result =
-            datamodel.get_expression_alternative_value(&self.type_value, &self.type_expr);
+        let type_result = datamodel
+            .get_expression_alternative_value(self.type_value.as_str(), self.type_expr.as_str());
 
         let type_val = match type_result {
             Ok(val) => val,
@@ -484,7 +582,7 @@ impl ExecutableContent for SendParameters {
 
                 fsm.schedule(delay_ms, move || {
                     info!("send '{}' to '{}'", event, target);
-                    let _ignored = iopc.send(&global_clone, &target, event.clone());
+                    iopc.send(&global_clone, target.as_str(), event.clone());
                 });
             }
             None => {
@@ -495,7 +593,7 @@ impl ExecutableContent for SendParameters {
         }
     }
 
-    fn get_type(&self) -> &str {
+    fn get_type(&self) -> u8 {
         TYPE_SEND
     }
 
@@ -513,7 +611,7 @@ impl ExecutableContent for SendParameters {
                 ("type_expr", &self.type_expr),
                 ("delay", &self.delay_ms.to_string()),
                 ("delay_expr", &self.delay_expr),
-                ("name_list", &self.name_list),
+                ("name_list", &vec_to_string(&self.name_list)),
                 ("content", &format!("{:?}", self.content)),
                 ("params", &opt_vec_to_string(&self.params)),
             ],
@@ -527,29 +625,23 @@ mod tests {
 
     #[test]
     fn delay_parse() {
-        assert_eq!(parse_duration_to_milliseconds(&"6.7s".to_string()), 6700);
-        assert_eq!(
-            parse_duration_to_milliseconds(&"0.5d".to_string()),
-            12 * 60 * 60 * 1000
-        );
-        assert_eq!(parse_duration_to_milliseconds(&"1m".to_string()), 60 * 1000);
-        assert_eq!(parse_duration_to_milliseconds(&"0.001s".to_string()), 1);
-        assert_eq!(parse_duration_to_milliseconds(&"6.7S".to_string()), 6700);
-        assert_eq!(
-            parse_duration_to_milliseconds(&"0.5D".to_string()),
-            12 * 60 * 60 * 1000
-        );
-        assert_eq!(parse_duration_to_milliseconds(&"1M".to_string()), 60 * 1000);
-        assert_eq!(parse_duration_to_milliseconds(&"0.001S".to_string()), 1);
+        assert_eq!(parse_duration_to_milliseconds("6.7s"), 6700);
+        assert_eq!(parse_duration_to_milliseconds("0.5d"), 12 * 60 * 60 * 1000);
+        assert_eq!(parse_duration_to_milliseconds("1m"), 60 * 1000);
+        assert_eq!(parse_duration_to_milliseconds("0.001s"), 1);
+        assert_eq!(parse_duration_to_milliseconds("6.7S"), 6700);
+        assert_eq!(parse_duration_to_milliseconds("0.5D"), 12 * 60 * 60 * 1000);
+        assert_eq!(parse_duration_to_milliseconds("1M"), 60 * 1000);
+        assert_eq!(parse_duration_to_milliseconds("0.001S"), 1);
 
-        assert_eq!(parse_duration_to_milliseconds(&"x1S".to_string()), -1);
-        assert_eq!(parse_duration_to_milliseconds(&"1Sx".to_string()), -1);
+        assert_eq!(parse_duration_to_milliseconds("x1S"), -1);
+        assert_eq!(parse_duration_to_milliseconds("1Sx"), -1);
     }
 }
 
 /// a duration.
 /// RegExp: "\\d*(\\.\\d+)?(ms|s|m|h|d))").
-pub fn parse_duration_to_milliseconds(d: &String) -> i64 {
+pub fn parse_duration_to_milliseconds(d: &str) -> i64 {
     lazy_static! {
         static ref DURATION_RE: Regex =
             Regex::new(r"^(\d*(\.\d+)?)(MS|S|M|H|D|ms|s|m|h|d)$").unwrap();
@@ -571,16 +663,16 @@ pub fn parse_duration_to_milliseconds(d: &String) -> i64 {
                 let mut v: f64 = value.parse::<f64>().unwrap();
                 match unit {
                     "D" | "d" => {
-                        v = v * 24.0 * 60.0 * 60.0 * 1000.0;
+                        v *= 24.0 * 60.0 * 60.0 * 1000.0;
                     }
                     "H" | "h" => {
-                        v = v * 60.0 * 60.0 * 1000.0;
+                        v *= 60.0 * 60.0 * 1000.0;
                     }
                     "M" | "m" => {
-                        v = v * 60000.0;
+                        v *= 60000.0;
                     }
                     "S" | "s" => {
-                        v = v * 1000.0;
+                        v *= 1000.0;
                     }
                     "MS" | "ms" => {}
                     _ => {
@@ -593,6 +685,7 @@ pub fn parse_duration_to_milliseconds(d: &String) -> i64 {
     }
 }
 
+#[derive(Default)]
 pub struct DefaultExecutableContentTracer {
     trace_depth: usize,
 }
@@ -611,7 +704,15 @@ impl ExecutableContentTracer for DefaultExecutableContentTracer {
     fn print_name_and_attributes(&mut self, ec: &dyn ExecutableContent, attrs: &[(&str, &String)]) {
         let mut buf = String::new();
 
-        buf.push_str(format!("{:1$}{2} [", " ", 2 * self.trace_depth, ec.get_type()).as_str());
+        buf.push_str(
+            format!(
+                "{:1$}{2} [",
+                " ",
+                2 * self.trace_depth,
+                TYPE_NAMES[ec.get_type() as usize]
+            )
+            .as_str(),
+        );
 
         let mut first = true;
         for (name, value) in attrs {
@@ -624,7 +725,7 @@ impl ExecutableContentTracer for DefaultExecutableContentTracer {
                 buf.push_str(format!("{}:{}", name, value).as_str());
             }
         }
-        buf.push_str("]");
+        buf.push(']');
 
         self.trace(&buf);
     }
@@ -632,13 +733,10 @@ impl ExecutableContentTracer for DefaultExecutableContentTracer {
     fn print_sub_content(&mut self, name: &str, fsm: &Fsm, content_id: ExecutableContentId) {
         self.trace(format!("{:1$}{2} {{", " ", 2 * self.trace_depth, name).as_str());
         self.trace_depth += 1;
-        match fsm.executableContent.get(&content_id) {
-            Some(vec) => {
-                for ec in vec {
-                    ec.trace(self, fsm);
-                }
+        if let Some(vec) = fsm.executableContent.get(&content_id) {
+            for ec in vec {
+                ec.trace(self, fsm);
             }
-            None => {}
         }
         self.trace_depth -= 1;
         self.trace(format!("{:1$}}}", " ", 2 * self.trace_depth).as_str());

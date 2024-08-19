@@ -3,7 +3,8 @@
 extern crate core;
 
 use std::collections::HashMap;
-use std::env;
+use std::fs::File;
+use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 #[cfg(test)]
@@ -17,12 +18,18 @@ use log::info;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 use crate::basic_http_event_io_processor::BasicHTTPEventIOProcessor;
 use crate::event_io_processor::EventIOProcessor;
+use crate::fsm;
 use crate::fsm::{Event, FinishMode, InvokeId, ParamPair, ScxmlSession, SessionId};
 use crate::scxml_event_io_processor::ScxmlEventIOProcessor;
+#[cfg(feature = "xml")]
+use crate::scxml_reader;
+use crate::scxml_reader::include_path_from_arguments;
+use crate::serializer::default_protocol_reader::DefaultProtocolReader;
+use crate::serializer::fsm_reader::FsmReader;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
-use crate::{fsm, scxml_reader, ArgOption};
 
+#[derive(Default)]
 pub struct ExecuteState {
     pub processors: Vec<Box<dyn EventIOProcessor>>,
     pub sessions: HashMap<SessionId, ScxmlSession>,
@@ -30,11 +37,10 @@ pub struct ExecuteState {
 
 impl ExecuteState {
     pub fn new() -> ExecuteState {
-        let e = ExecuteState {
+        ExecuteState {
             processors: Vec::new(),
             sessions: HashMap::new(),
-        };
-        e
+        }
     }
 }
 
@@ -44,27 +50,6 @@ impl ExecuteState {
 pub struct FsmExecutor {
     pub state: Arc<Mutex<ExecuteState>>,
     pub include_paths: Vec<PathBuf>,
-}
-
-pub static INCLUDE_PATH_ARGUMENT_OPTION: ArgOption = ArgOption {
-    name: "includePaths",
-    with_value: true,
-    required: false,
-};
-
-pub fn include_path_from_arguments(
-    named_arguments: &HashMap<&'static str, String>,
-) -> Vec<PathBuf> {
-    let mut include_paths = Vec::new();
-    match named_arguments.get(INCLUDE_PATH_ARGUMENT_OPTION.name) {
-        None => {}
-        Some(paths) => {
-            for pa in env::split_paths(&paths) {
-                include_paths.push(pa.to_owned());
-            }
-        }
-    }
-    include_paths
 }
 
 impl FsmExecutor {
@@ -102,6 +87,7 @@ impl FsmExecutor {
         e
     }
 
+    #[cfg(feature = "xml")]
     pub fn set_include_paths_from_arguments(
         &mut self,
         named_arguments: &HashMap<&'static str, String>,
@@ -119,12 +105,8 @@ impl FsmExecutor {
     pub fn shutdown(&mut self) {
         let mut guard = self.state.lock().unwrap();
         while !guard.processors.is_empty() {
-            let p = guard.processors.pop();
-            match p {
-                Some(mut pp) => {
-                    pp.shutdown();
-                }
-                None => {}
+            if let Some(mut pp) = guard.processors.pop() {
+                pp.shutdown();
             }
         }
     }
@@ -149,15 +131,38 @@ impl FsmExecutor {
     pub fn execute_with_data(
         &mut self,
         uri: &str,
-        data: &Vec<ParamPair>,
+        data: &[ParamPair],
         parent: Option<SessionId>,
         invoke_id: &InvokeId,
         #[cfg(feature = "Trace")] trace: TraceMode,
     ) -> Result<ScxmlSession, String> {
-        info!("Loading FSM from {}", uri);
+        let extension = uri.rsplit('.').next().unwrap_or_default();
+
+        let mut sm = Err("".to_string());
 
         // Use reader to parse the scxml file:
-        let sm = scxml_reader::parse_from_uri(uri.to_string(), &self.include_paths);
+        #[cfg(feature = "xml")]
+        if extension.eq_ignore_ascii_case("scxml") || extension.eq_ignore_ascii_case("xml") {
+            info!("Loading FSM from XML {}", uri);
+            sm = scxml_reader::parse_from_uri(uri.to_string(), &self.include_paths);
+        }
+
+        #[cfg(feature = "serializer")]
+        if extension.eq_ignore_ascii_case("rfsm") {
+            info!("Loading FSM from binary {}", uri);
+            sm = match File::open(uri) {
+                Ok(f) => {
+                    let protocol = DefaultProtocolReader::new(BufReader::new(f));
+                    let mut reader = FsmReader::new(Box::new(protocol));
+                    reader.read()
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+
+        #[cfg(all(not(feature = "xml"), not(feature = "serializer")))]
+        let sm = Ok(Box::new(Fsm::new()));
+
         match sm {
             Ok(mut fsm) => {
                 #[cfg(feature = "Trace")]
@@ -167,17 +172,15 @@ impl FsmExecutor {
                 let session = fsm::start_fsm_with_data(fsm, Box::new(self.clone()), data);
                 Ok(session)
             }
-            Err(message) => {
-                return Err(message);
-            }
+            Err(message) => Err(message),
         }
     }
 
     /// Loads and starts the specified FSM with some data set.
     pub fn execute_with_data_from_xml(
         &mut self,
-        xml: &String,
-        data: &Vec<ParamPair>,
+        xml: &str,
+        data: &[ParamPair],
         parent: Option<SessionId>,
         invoke_id: &InvokeId,
         finish_mode: FinishMode,
@@ -186,7 +189,11 @@ impl FsmExecutor {
         info!("Loading FSM from XML");
 
         // Use reader to parse the XML:
-        let sm = scxml_reader::parse_from_xml_with_includes(xml.clone(), &self.include_paths);
+        #[cfg(feature = "xml")]
+        let sm = scxml_reader::parse_from_xml_with_includes(xml.to_string(), &self.include_paths);
+        #[cfg(not(feature = "xml"))]
+        let sm = Ok(Box::new(Fsm::new()));
+
         match sm {
             Ok(mut fsm) => {
                 #[cfg(feature = "Trace")]
@@ -201,9 +208,7 @@ impl FsmExecutor {
                 );
                 Ok(session)
             }
-            Err(message) => {
-                return Err(message);
-            }
+            Err(message) => Err(message),
         }
     }
 

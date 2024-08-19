@@ -3,6 +3,7 @@
 //! See [W3C:Algorithm for SCXML Interpretation](/doc/W3C_SCXML_2024_07_13/index.html#AlgorithmforSCXMLInterpretation)
 
 #![allow(non_camel_case_types)]
+#![allow(clippy::doc_lazy_continuation)]
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{Debug, Display, Formatter};
@@ -30,6 +31,7 @@ use crate::datamodel::{
 use crate::ecma_script_datamodel::{ECMAScriptDatamodel, ECMA_SCRIPT_LC};
 use crate::event_io_processor::EventIOProcessor;
 use crate::executable_content::ExecutableContent;
+use crate::fsm::BindingType::{Early, Late};
 use crate::fsm_executor::FsmExecutor;
 use crate::get_global;
 #[cfg(feature = "Trace")]
@@ -48,17 +50,17 @@ pub fn start_fsm(sm: Box<Fsm>, executor: Box<FsmExecutor>) -> ScxmlSession {
 }
 
 pub fn start_fsm_with_data(
-    sm: Box<crate::fsm::Fsm>,
+    sm: Box<Fsm>,
     executor: Box<FsmExecutor>,
-    data: &Vec<ParamPair>,
-) -> crate::fsm::ScxmlSession {
+    data: &[ParamPair],
+) -> ScxmlSession {
     start_fsm_with_data_and_finish_mode(sm, executor, data, FinishMode::DISPOSE)
 }
 
 pub fn start_fsm_with_data_and_finish_mode(
     mut sm: Box<Fsm>,
     executor: Box<FsmExecutor>,
-    data: &Vec<ParamPair>,
+    data: &[ParamPair],
     finish_mode: FinishMode,
 ) -> ScxmlSession {
     #![allow(non_snake_case)]
@@ -74,7 +76,7 @@ pub fn start_fsm_with_data_and_finish_mode(
         }
     }
 
-    let data_copy = data.clone();
+    let data_copy = data.to_vec();
     let session_id: SessionId = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut session = ScxmlSession::new_without_join_handle(session_id, sender.clone());
 
@@ -111,7 +113,8 @@ pub fn start_fsm_with_data_and_finish_mode(
                     let mut global = get_global!(datamodel);
                     global.externalQueue = externalQueue;
                     global.session_id = session_id;
-                    global.caller_invoke_id = sm.caller_invoke_id.clone();
+                    global.caller_invoke_id =
+                        Option::map(sm.caller_invoke_id.as_ref(), |x| x.clone());
                     global.parent_session_id = sm.parent_session_id;
                     global.executor = Some(executor);
                 }
@@ -133,7 +136,7 @@ pub fn start_fsm_with_data_and_finish_mode(
 // Structs and methods are designed to match the signatures in the W3c-Pseudo-code.
 
 /// ## General Purpose List type, as used in the W3C algorithm.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct List<T: Clone> {
     data: Vec<T>,
 }
@@ -215,7 +218,7 @@ impl<T: Clone + PartialEq> List<T> {
         let mut t = List::new();
 
         for i in self.data.iter() {
-            if f(&(*i)) {
+            if f(i) {
                 t.data.push((*i).clone());
             }
         }
@@ -285,7 +288,7 @@ impl<T: Clone + PartialEq> List<T> {
 ///
 /// The notation [...] is used as a list constructor, so that '[t]' denotes a list whose only member
 /// is the object t.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OrderedSet<T> {
     pub(crate) data: Vec<T>,
 }
@@ -325,7 +328,7 @@ impl<T: Clone + PartialEq> OrderedSet<T> {
     /// (s must also be an OrderedSet)
     pub fn union(&mut self, s: &OrderedSet<T>) {
         for si in &s.data {
-            if !self.isMember(&si) {
+            if !self.isMember(si) {
                 self.add(si.clone());
             }
         }
@@ -424,7 +427,7 @@ impl<T: Clone + PartialEq> OrderedSet<T> {
 }
 
 /// Queue datatype used by the algorithm
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Queue<T> {
     data: VecDeque<T>,
 }
@@ -467,6 +470,12 @@ pub struct BlockingQueue<T> {
     pub receiver: Arc<Mutex<Receiver<T>>>,
 }
 
+impl<T> Default for BlockingQueue<T> {
+    fn default() -> Self {
+        BlockingQueue::new()
+    }
+}
+
 impl<T> BlockingQueue<T> {
     fn new() -> BlockingQueue<T> {
         let (sender, receiver) = channel();
@@ -494,7 +503,7 @@ impl<T> BlockingQueue<T> {
 /// table[foo] = bar sets the value associated with foo to be bar.
 /// #Actual implementation:
 /// Instead of the Operators, methods are used.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HashTable<K, T> {
     data: HashMap<K, T>,
 }
@@ -545,10 +554,30 @@ pub type StateNameMap = HashMap<Name, StateId>;
 pub type TransitionMap = HashMap<TransitionId, Transition>;
 
 /// Datamodel binding type. See [W3C SCXML Data Binding](/doc/W3C_SCXML_2024_07_13/index.html#DataBinding)
-#[derive(Debug, Clone, PartialEq, Copy)]
+#[derive(Debug, Clone, PartialEq, Copy, Default)]
 pub enum BindingType {
+    #[default]
     Early,
     Late,
+}
+
+impl BindingType {
+    pub fn from_ordinal(ordinal: u8) -> BindingType {
+        match ordinal {
+            1 => Early,
+            2 => Late,
+            _ => {
+                panic!("Unknown ordinal {} for BindingType", ordinal);
+            }
+        }
+    }
+
+    pub fn ordinal(&self) -> u8 {
+        match self {
+            Early => 1u8,
+            Late => 2u8,
+        }
+    }
 }
 
 impl FromStr for BindingType {
@@ -564,12 +593,14 @@ impl FromStr for BindingType {
 }
 
 /// Event type.
-#[derive(Debug, Clone, PartialEq, Copy)]
+#[derive(Debug, Clone, PartialEq, Copy, Default)]
 pub enum EventType {
     /// for events raised by the platform itself, such as error events
     platform,
     /// for events raised by \<raise\> and \<send\> with target '_internal'
     internal,
+
+    #[default]
     /// for all other events
     external,
 }
@@ -594,9 +625,9 @@ impl ParamPair {
     pub fn new_moved(name: String, value: Data) -> ParamPair {
         ParamPair { name, value }
     }
-    pub fn new(name: &String, value: &Data) -> ParamPair {
+    pub fn new(name: &str, value: &Data) -> ParamPair {
         ParamPair {
-            name: name.clone(),
+            name: name.to_string(),
             value: value.clone(),
         }
     }
@@ -616,7 +647,7 @@ impl ParamPair {
 /// - invokeid. If this event is generated from an invoked child process, the SCXML Processor must set this field to the invoke id of the invocation that triggered the child process. Otherwise it must leave it blank.
 /// - data. This field contains whatever data the sending entity chose to include in this event. The receiving SCXML Processor should reformat this data to match its data model, but must not otherwise modify it. If the conversion is not possible, the Processor must leave the field blank and must place an error 'error.execution' in the internal event queue.
 ///
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Event {
     pub name: String,
     pub etype: EventType,
@@ -634,7 +665,7 @@ pub struct Event {
 
 impl Display for Event {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name.to_string())
+        write!(f, "{}", self.name)
     }
 }
 
@@ -756,7 +787,7 @@ pub type InvokeId = String;
 
 pub type EventSender = Sender<Box<Event>>;
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct CommonContent {
     /// content inside \<content\> child
     pub content: Option<String>,
@@ -784,7 +815,7 @@ pub fn push_param(params: &mut OptionalParams, param: Parameter) {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Default)]
 /// *W3C says*:
 /// The \<invoke\> element is used to create an instance of an external service.
 pub struct Invoke {
@@ -881,89 +912,11 @@ impl Debug for Invoke {
 }
 
 /// Stores \<param\> elements for \<send\>, \<donedata\> or \<invoke\>
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Parameter {
     pub name: String,
     pub expr: String,
     pub location: String,
-}
-
-pub struct Cancel {
-    pub send_id: String,
-    pub send_id_expr: String,
-}
-
-/// Holds all parameters of a \<send\> call.
-pub struct SendParameters {
-    /// SCXML \<send\> attribute 'idlocation'
-    pub name_location: String,
-    /// SCXML \<send\> attribute 'id'.
-    pub name: String,
-    /// SCXML \<send\> attribute 'event'.
-    pub event: String,
-    /// SCXML \<send\> attribute 'eventexpr'.
-    pub event_expr: String,
-    /// SCXML \<send\> attribute 'target'.
-    pub target: String,
-    /// SCXML \<send\> attribute 'targetexpr'.
-    pub target_expr: String,
-    /// SCXML \<send\> attribute 'type'.
-    pub type_value: String,
-    /// SCXML \<send\> attribute 'typeexpr'.
-    pub type_expr: String,
-    /// SCXML \<send\> attribute 'delay' in milliseconds.
-    pub delay_ms: u64,
-    /// SCXML \<send\> attribute 'delayexpr'.
-    pub delay_expr: String,
-    /// SCXML \<send\> attribute 'namelist'. Must not be specified in conjunction with 'content'.
-    pub name_list: String,
-    /// \<param\> children
-    pub params: Option<Vec<Parameter>>,
-    pub content: Option<CommonContent>,
-}
-
-impl SendParameters {
-    pub fn new() -> SendParameters {
-        SendParameters {
-            name_location: "".to_string(),
-            name: "".to_string(),
-            event: "".to_string(),
-            event_expr: "".to_string(),
-            target: "".to_string(),
-            target_expr: "".to_string(),
-            type_value: "".to_string(),
-            type_expr: "".to_string(),
-            delay_ms: 0,
-            delay_expr: "".to_string(),
-            name_list: "".to_string(),
-            params: None,
-            content: None,
-        }
-    }
-}
-
-impl Debug for SendParameters {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Send").field("name", &self.name).finish()
-    }
-}
-
-impl Cancel {
-    pub fn new() -> Cancel {
-        Cancel {
-            send_id: String::new(),
-            send_id_expr: String::new(),
-        }
-    }
-}
-
-impl Debug for Cancel {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Cancel")
-            .field("send_id", &self.send_id)
-            .field("send_id_expr", &self.send_id_expr)
-            .finish()
-    }
 }
 
 /// *W3C says*:
@@ -976,6 +929,7 @@ impl Debug for Cancel {
 /// accessing data of parents from inside a member, most global data is moved to
 /// this struct that is owned by the datamodel.
 #[allow(non_snake_case)]
+#[derive(Default)]
 pub struct GlobalData {
     pub executor: Option<Box<FsmExecutor>>,
     pub configuration: OrderedSet<StateId>,
@@ -1126,6 +1080,12 @@ pub struct Fsm {
     pub generate_id_count: u32,
 }
 
+impl Default for Fsm {
+    fn default() -> Self {
+        Fsm::new()
+    }
+}
+
 impl Debug for Fsm {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
@@ -1246,12 +1206,10 @@ impl Fsm {
         let s1 = self.get_state_by_id(*sid1);
         let s2 = self.get_state_by_id(*sid2);
 
-        if s1.doc_id > s2.doc_id {
-            std::cmp::Ordering::Greater
-        } else if s1.doc_id == s2.doc_id {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Less
+        match s1.doc_id {
+            di if di > s2.doc_id => std::cmp::Ordering::Greater,
+            di if di == s2.doc_id => std::cmp::Ordering::Equal,
+            _ => std::cmp::Ordering::Less,
         }
     }
 
@@ -1266,22 +1224,18 @@ impl Fsm {
     }
 
     fn transition_document_order(&self, t1: &&Transition, t2: &&Transition) -> std::cmp::Ordering {
-        if t1.doc_id > t2.doc_id {
-            std::cmp::Ordering::Greater
-        } else if t1.doc_id == t2.doc_id {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Less
+        match t1.doc_id {
+            ti if ti > t2.doc_id => std::cmp::Ordering::Greater,
+            ti if ti == t2.doc_id => std::cmp::Ordering::Equal,
+            _ => std::cmp::Ordering::Less,
         }
     }
 
     fn invoke_document_order(s1: &Invoke, s2: &Invoke) -> std::cmp::Ordering {
-        if s1.doc_id > s2.doc_id {
-            std::cmp::Ordering::Greater
-        } else if s1.doc_id == s2.doc_id {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Less
+        match s1.doc_id {
+            si if si > s2.doc_id => std::cmp::Ordering::Greater,
+            si if si == s2.doc_id => std::cmp::Ordering::Equal,
+            _ => std::cmp::Ordering::Less,
         }
     }
 
@@ -1362,7 +1316,7 @@ impl Fsm {
             if state.doc_id == 0 {
                 #[cfg(feature = "Trace")]
                 self.tracer
-                    .trace(&format!("Referenced state '{}' is not declared", state.name).as_str());
+                    .trace(format!("Referenced state '{}' is not declared", state.name).as_str());
                 return false;
             }
         }
@@ -1404,17 +1358,16 @@ impl Fsm {
     /// processed an external event. Each iteration through the loop consists of four main steps:
     /// 1) Complete the macrostep by repeatedly taking any internally enabled transitions, namely
     /// those that don't require an event or that are triggered by an internal event.
-    /// After each such transition/microstep, check to see if we have reached a final state.
-    /// 2) When there are no more internally enabled transitions available, the macrostep is done.
-    /// Execute any \<invoke\> tags for states that we entered on the last iteration through the loop
-    /// 3) If any internal events have been generated by the invokes, repeat step 1 to handle any
-    /// errors raised by the \<invoke\> elements.
-    /// 4) When the internal event queue is empty, wait for
-    /// an external event and then execute any transitions that it triggers. However special
-    /// preliminary processing is applied to the event if the state has executed any \<invoke\>
-    /// elements. First, if this event was generated by an invoked process, apply \<finalize\>
-    /// processing to it. Secondly, if any \<invoke\> elements have autoforwarding set, forward the
-    /// event to them. These steps apply before the transitions are taken.
+    /// After each such transition/microstep, check to see if we have reached a final state. 2) When
+    /// there are no more internally enabled transitions available, the macrostep is done. Execute
+    /// any \<invoke\> tags for states that we entered on the last iteration through the loop 3) If
+    /// any internal events have been generated by the invokes, repeat step 1 to handle any errors
+    /// raised by the \<invoke\> elements. 4) When the internal event queue is empty, wait for an
+    /// external event and then execute any transitions that it triggers. However special preliminary
+    /// processing is applied to the event if the state has executed any \<invoke\> elements. First,
+    /// if this event was generated by an invoked process, apply \<finalize\> processing to it.
+    /// Secondly, if any \<invoke\> elements have autoforwarding set, forward the event to them.
+    /// These steps apply before the transitions are taken.
     ///
     /// This event loop thus enforces run-to-completion semantics, in which the system process an external event and then takes all the 'follow-up' transitions that the processing has enabled before looking for another external event. For example, suppose that the external event queue contains events ext1 and ext2 and the machine is in state s1. If processing ext1 takes the machine to s2 and generates internal event int1, and s2 contains a transition t triggered by int1, the system is guaranteed to take t, no matter what transitions s2 or other states have that would be triggered by ext2. Note that this is true even though ext2 was already in the external event queue when int1 was generated. In effect, the algorithm treats the processing of int1 as finishing up the processing of ext1.
     /// ```ignore
@@ -1511,11 +1464,7 @@ impl Fsm {
                 .sort(&|s1, s2| self.state_entry_order(s1, s2));
             for sid in sortedStatesToInvoke.iterator() {
                 let state = self.get_state_by_id(*sid);
-                for inv in state
-                    .invoke
-                    .sort(&|i1, i2| Fsm::invoke_document_order(i1, i2))
-                    .iterator()
-                {
+                for inv in state.invoke.sort(&Fsm::invoke_document_order).iterator() {
                     self.invoke(datamodel, inv);
                 }
             }
@@ -1692,7 +1641,7 @@ impl Fsm {
         {
             let global = get_global!(datamodel);
             caller_invoke_id = global.caller_invoke_id.clone();
-            parent_session_id = global.parent_session_id.clone();
+            parent_session_id = global.parent_session_id;
         }
         match parent_session_id {
             None => {
@@ -1707,14 +1656,10 @@ impl Fsm {
                         // TODO: Evaluate done_data
                         let mut event = Event::new("done.invoke.", &invoke_id, None, None);
                         event.invoke_id = Some(invoke_id);
-                        match self.send_to_session(session_id, datamodel, event) {
-                            Err(_e) => {
-                                #[cfg(feature = "Trace")]
-                                self.tracer.trace(
-                                    format!("Failed to send 'done.invoke'. {}", _e).as_str(),
-                                );
-                            }
-                            _ => {}
+                        if let Err(_e) = self.send_to_session(session_id, datamodel, event) {
+                            #[cfg(feature = "Trace")]
+                            self.tracer
+                                .trace(format!("Failed to send 'done.invoke'. {}", _e).as_str());
                         }
                     }
                 }
@@ -2030,7 +1975,7 @@ impl Fsm {
                 if h.history_type == HistoryType::Deep {
                     let stateIdList =
                         self.state_list_to_id_set(&configStateList.filter_by(&|s0| -> bool {
-                            self.isAtomicState(*s0) && self.isDescendant(s0.id, s.id)
+                            self.isAtomicState(s0) && self.isDescendant(s0.id, s.id)
                         }));
                     ahistory.put_move(h.id, stateIdList);
                 } else {
@@ -2139,7 +2084,7 @@ impl Fsm {
         {
             #[cfg(feature = "Trace_State")]
             {
-                self.tracer.trace_enter_state(&self.get_state_by_id(*s));
+                self.tracer.trace_enter_state(self.get_state_by_id(*s));
             }
             {
                 let mut gd = get_global!(datamodel);
@@ -2161,10 +2106,8 @@ impl Fsm {
             {
                 let state_s: &State = self.get_state_by_id(*s);
                 exe.push(state_s.onentry);
-                if statesForDefaultEntry.isMember(&s) {
-                    if state_s.initial > 0 {
-                        exe.push(self.get_transition_by_id(state_s.initial).content);
-                    }
+                if statesForDefaultEntry.isMember(s) && state_s.initial > 0 {
+                    exe.push(self.get_transition_by_id(state_s.initial).content);
                 }
                 if defaultHistoryContent.has(*s) {
                     exe.push(*defaultHistoryContent.get(*s));
@@ -2204,17 +2147,16 @@ impl Fsm {
                     );
                     let stateParent = self.get_state_by_id(parent);
                     let grandparent: StateId = stateParent.parent;
-                    if self.isParallelState(grandparent) {
-                        if self
+                    if self.isParallelState(grandparent)
+                        && self
                             .getChildStates(grandparent)
                             .every(&|s: &StateId| -> bool { self.isInFinalState(datamodel, *s) })
-                        {
-                            let grandparentS = self.get_state_by_id(grandparent);
-                            self.enqueue_internal(
-                                datamodel,
-                                Event::new("done.state.", &grandparentS.name, None, None),
-                            );
-                        }
+                    {
+                        let grandparentS = self.get_state_by_id(grandparent);
+                        self.enqueue_internal(
+                            datamodel,
+                            Event::new("done.state.", &grandparentS.name, None, None),
+                        );
                     }
                 }
             }
@@ -2906,9 +2848,7 @@ impl Fsm {
         }
 
         #[allow(non_snake_case)]
-        let invokeId;
-
-        if inv.invoke_id.is_empty() {
+        let invokeId = if inv.invoke_id.is_empty() {
             // W3C:
             // A conformant SCXML document may specify either the 'id' or 'idlocation' attribute, but
             // must not specify both. If the 'idlocation' attribute is present, the SCXML Processor
@@ -2919,16 +2859,18 @@ impl Fsm {
             // the form stateid.platformid, where stateid is the id of the state containing this
             // element and platformid is automatically generated. platformid must be unique within
             // the current session.
-            invokeId = format!(
+            format!(
                 "{}.{}",
                 &inv.parent_state_name,
                 PLATFORM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
             )
         } else {
-            invokeId = inv.invoke_id.clone()
-        }
+            inv.invoke_id.clone()
+        };
 
-        let src = match datamodel.get_expression_alternative_value(&inv.src, &inv.src_expr) {
+        let src = match datamodel
+            .get_expression_alternative_value(inv.src.as_str(), inv.src_expr.as_str())
+        {
             Err(_) => {
                 // Error -> Abort
                 return;
@@ -2940,7 +2882,7 @@ impl Fsm {
             match datamodel.get_by_location(name) {
                 None => {}
                 Some(value) => {
-                    name_values.push(ParamPair::new(name, &value));
+                    name_values.push(ParamPair::new(name.as_str(), &value));
                 }
             }
         }
@@ -2972,7 +2914,7 @@ impl Fsm {
                         .as_mut()
                         .unwrap()
                         .execute_with_data_from_xml(
-                            &content,
+                            content.as_str(),
                             &name_values,
                             Some(session_id),
                             &invokeId,
@@ -3038,7 +2980,7 @@ impl Fsm {
             cond = t.cond.clone();
         }
         match cond {
-            Some(c) => match datamodel.execute_condition(&c.as_str()) {
+            Some(c) => match datamodel.execute_condition(c.as_str()) {
                 Ok(v) => v,
                 Err(_e) => {
                     datamodel.internal_error_execution();
@@ -3087,9 +3029,26 @@ impl Fsm {
             cb();
         }
     }
+
+    /// Very basic compare.
+    /// TODO: needs to be extended if the tests get more complex.
+    #[cfg(test)]
+    pub fn compare_to(&self, other: &Fsm) -> bool {
+        if self.name.eq(&other.name)
+            && self.binding == other.binding
+            && self.states.len() == other.states.len()
+            && self.transitions.len() == other.transitions.len()
+            && self.executableContent.len() == other.executableContent.len()
+            && self.datamodel.eq(&other.datamodel)
+        {
+            true
+        } else {
+            false
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DoneData {
     /// content of \<content\> child
     pub content: Option<CommonContent>,
@@ -3123,31 +3082,31 @@ impl DoneData {
 ///
 /// 3.3.2 Children
 /// - \<onentry\> Optional element holding executable content to be run upon entering this <state>.
-///   Occurs 0 or more times. See 3.8 \<onentry\>
+///    Occurs 0 or more times. See 3.8 \<onentry\>
 /// - \<onexit\> Optional element holding executable content to be run when exiting this <state>.
-///   Occurs 0 or more times. See 3.9 \<onexit\>
+///    Occurs 0 or more times. See 3.9 \<onexit\>
 /// - \<transition\> Defines an outgoing transition from this state. Occurs 0 or more times.
-///   See 3.5 <transition>
+///    See 3.5 <transition>
 /// - \<initial\> In states that have substates, an optional child which identifies the default
-///   initial state. Any transition which takes the parent state as its target will result in the
-///   state machine also taking the transition contained inside the <initial> element.
-///   See 3.6 \<initial\>
+///    initial state. Any transition which takes the parent state as its target will result in the
+///    state machine also taking the transition contained inside the <initial> element.\
+///    See 3.6 \<initial\>
 /// - \<state\> Defines a sequential substate of the parent state. Occurs 0 or more times.
 /// - \<parallel\> Defines a parallel substate. Occurs 0 or more times. See 3.4 \<parallel\>
 /// - \<final\>. Defines a final substate. Occurs 0 or more times. See 3.7 \<final\>.
 /// - \<history\> A child pseudo-state which records the descendant state(s) that the parent state
-///   was in the last time the system transitioned from the parent.
-///   May occur 0 or more times. See 3.10 \<history\>.
+///    was in the last time the system transitioned from the parent.\
+///    May occur 0 or more times. See 3.10 \<history\>.
 /// - \<datamodel\> Defines part or all of the data model. Occurs 0 or 1 times. See 5.2 \<datamodel\>
 /// - \<invoke> Invokes an external service. Occurs 0 or more times. See 6.4 \<invoke\> for details.
 ///
 /// ##Definitions:
 /// - An atomic state is a \<state\> that has no \<state\>, \<parallel\> or \<final\> children.
 /// - A compound state is a \<state\> that has \<state\>, \<parallel\>, or \<final\> children
-///   (or a combination of these).
+///    (or a combination of these).
 /// - The default initial state(s) of a compound state are those specified by the 'initial' attribute
-///   or \<initial\> element, if either is present. Otherwise it is the state's first child state
-///   in document order.
+///    or \<initial\> element, if either is present. Otherwise it is the state's first child state
+///    in document order.
 ///
 /// In a conformant SCXML document, a compound state may specify either an "initial" attribute or an
 /// \<initial\> element, but not both. See 3.6 \<initial\> for a discussion of the difference between
@@ -3202,11 +3161,11 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(name: &String) -> State {
+    pub fn new(name: &str) -> State {
         State {
             id: 0,
             doc_id: 0,
-            name: name.clone(),
+            name: name.to_string(),
             initial: 0,
             states: vec![],
             onentry: 0,
@@ -3237,11 +3196,30 @@ impl PartialEq for State {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, Copy)]
+#[repr(u8)]
 pub enum HistoryType {
     Shallow,
     Deep,
     None,
+}
+
+impl HistoryType {
+    pub fn ordinal(&self) -> u8 {
+        match self {
+            HistoryType::Shallow => 1u8,
+            HistoryType::Deep => 2u8,
+            HistoryType::None => 0u8,
+        }
+    }
+
+    pub fn from_ordinal(v: u8) -> HistoryType {
+        match v {
+            1 => HistoryType::Shallow,
+            2 => HistoryType::Deep,
+            _ => HistoryType::None,
+        }
+    }
 }
 
 pub fn map_history_type(ts: &String) -> HistoryType {
@@ -3253,10 +3231,31 @@ pub fn map_history_type(ts: &String) -> HistoryType {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Default)]
+#[repr(u8)]
 pub enum TransitionType {
     Internal,
+    #[default]
     External,
+}
+
+impl TransitionType {
+    pub fn from_ordinal(ordinal: u8) -> TransitionType {
+        match ordinal {
+            0 => TransitionType::Internal,
+            1 => TransitionType::External,
+            _ => {
+                panic!("Unknown ordinal {} for TransitionType", ordinal);
+            }
+        }
+    }
+
+    pub fn ordinal(&self) -> u8 {
+        match self {
+            TransitionType::Internal => 0u8,
+            TransitionType::External => 1u8,
+        }
+    }
 }
 
 pub fn map_transition_type(ts: &String) -> TransitionType {
@@ -3274,7 +3273,7 @@ pub(crate) static SESSION_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 pub type TransitionId = u32;
 
 /// A state to state transition with references to content that shall be executed with the transition.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Transition {
     pub id: TransitionId,
     pub doc_id: DocumentId,
@@ -3292,10 +3291,6 @@ pub struct Transition {
 impl PartialEq for Transition {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
-    }
-
-    fn ne(&self, other: &Self) -> bool {
-        self.id != other.id
     }
 }
 
@@ -3344,7 +3339,7 @@ pub fn create_datamodel(
 }
 
 ////////////////////////////////////////
-//// Display support
+/// Display support
 
 impl Display for Fsm {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -3408,12 +3403,11 @@ impl Display for OrderedSet<u32> {
     }
 }
 
-pub(crate) fn vec_to_string<T: Display>(v: &Vec<T>) -> String {
+pub(crate) fn vec_to_string<T: Display>(v: &[T]) -> String {
     let mut s = "[".to_string();
 
-    let len = v.len();
-    for i in 0..len {
-        s += format!("{}{}", if i > 0 { "," } else { "" }, v[i]).as_str();
+    for (i, vi) in v.iter().enumerate() {
+        s += format!("{}{}", if i > 0 { "," } else { "" }, vi).as_str();
     }
     s += "]";
     s
@@ -3425,9 +3419,8 @@ pub(crate) fn opt_vec_to_string<T: Display>(v: &Option<Vec<T>>) -> String {
         Some(v) => {
             let mut s = "[".to_string();
 
-            let len = v.len();
-            for i in 0..len {
-                s += format!("{}{}", if i > 0 { "," } else { "" }, v[i]).as_str();
+            for (i, vi) in v.iter().enumerate() {
+                s += format!("{}{}", if i > 0 { "," } else { "" }, vi).as_str();
             }
             s += "]";
             s
@@ -3513,9 +3506,9 @@ mod tests {
         l.push("ghi".to_string());
         l.push("xyz".to_string());
 
-        let m = l.some(&|s| -> bool { *s == "Abc".to_string() });
+        let m = l.some(&|s| -> bool { *s == "Abc" });
 
-        assert_eq!(m, true);
+        assert!(m);
     }
 
     #[test]
@@ -3527,10 +3520,10 @@ mod tests {
         l.push("xyz".to_string());
 
         let mut m = l.every(&|_s| -> bool { true });
-        assert_eq!(m, true);
+        assert!(m);
 
         m = l.every(&|s| -> bool { !s.eq(&"ghi".to_string()) });
-        assert_eq!(m, false);
+        assert!(!m);
     }
 
     #[test]
@@ -3577,7 +3570,7 @@ mod tests {
             let h = l2.head().clone();
             l2 = l2.tail();
             println!(" {}", h);
-            assert_eq!(h.eq(l1v.get(i).unwrap()), true);
+            assert!(h.eq(l1v.get(i).unwrap()));
             i += 1;
         }
         println!("=============");
@@ -3619,8 +3612,8 @@ mod tests {
         os1.union(&os2);
 
         assert_eq!(os1.size(), 7);
-        assert_eq!(os1.isMember(&"def2".to_string()), true);
-        assert_eq!(os1.isMember(&"Abc".to_string()), true);
+        assert!(os1.isMember(&"def2".to_string()));
+        assert!(os1.isMember(&"Abc".to_string()));
     }
 
     #[test]
@@ -3645,9 +3638,9 @@ mod tests {
         os.add("ghi".to_string());
         os.add("xyz".to_string());
 
-        let m = os.some(&|s| -> bool { *s == "Abc".to_string() });
+        let m = os.some(&|s| -> bool { *s == "Abc" });
 
-        assert_eq!(m, true);
+        assert!(m);
     }
 
     #[test]
@@ -3659,10 +3652,10 @@ mod tests {
         os.add("xyz".to_string());
 
         let mut m = os.every(&|_s| -> bool { true });
-        assert_eq!(m, true);
+        assert!(m);
 
         m = os.every(&|s| -> bool { !s.eq(&"ghi".to_string()) });
-        assert_eq!(m, false);
+        assert!(!m);
     }
 
     #[test]
@@ -3677,50 +3670,50 @@ mod tests {
         let mut os2: OrderedSet<String> = OrderedSet::new();
 
         let mut m = os1.hasIntersection(&os2);
-        assert_eq!(m, false);
+        assert!(!m);
 
         // One common elements
         os2.add("Abc".to_string());
         m = os1.hasIntersection(&os2);
-        assert_eq!(m, true);
+        assert!(m);
 
         // Same other un-common elements
         os2.add("Def".to_string());
         os2.add("Ghi".to_string());
         os2.add("Xyz".to_string());
         m = os1.hasIntersection(&os2);
-        assert_eq!(m, true);
+        assert!(m);
 
         // Same with TWO common elements
         os2.add("def".to_string());
         m = os1.hasIntersection(&os2);
-        assert_eq!(m, true);
+        assert!(m);
 
         // Remove common elements from first
         os1.delete(&"Abc".to_string());
         os1.delete(&"def".to_string());
         m = os1.hasIntersection(&os2);
-        assert_eq!(m, false);
+        assert!(!m);
 
         // Always common with itself
         m = os1.hasIntersection(&os1);
-        assert_eq!(m, true);
+        assert!(m);
 
         // but not if empty
         os1.clear();
         m = os1.hasIntersection(&os1);
         // Shall return false
-        assert_eq!(m, false);
+        assert!(!m);
     }
 
     #[test]
     #[allow(non_snake_case)]
     fn ordered_set_can_isEmpty() {
         let mut os1: OrderedSet<String> = OrderedSet::new();
-        assert_eq!(os1.isEmpty(), true);
+        assert!(os1.isEmpty());
 
         os1.add("Abc".to_string());
-        assert_eq!(os1.isEmpty(), false);
+        assert!(!os1.isEmpty());
     }
 
     #[test]
@@ -3728,7 +3721,7 @@ mod tests {
         let mut os1: OrderedSet<String> = OrderedSet::new();
         os1.add("Abc".to_string());
         os1.clear();
-        assert_eq!(os1.isEmpty(), true);
+        assert!(os1.isEmpty());
     }
 
     #[test]
@@ -3762,12 +3755,11 @@ mod tests {
                 .to_string(),
         );
 
-        assert!(!sm.is_err(), "FSM shall be parsed");
+        assert!(sm.is_ok(), "FSM shall be parsed");
 
         let fsm = sm.unwrap();
 
-        let mut expected_config = Vec::new();
-        expected_config.push("OuterFinal".to_string());
+        let expected_config = vec!["OuterFinal".to_string()];
 
         assert!(
             run_test_manual_with_send(
