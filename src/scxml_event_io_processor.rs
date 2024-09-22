@@ -35,7 +35,7 @@ pub const SCXML_TARGET_PARENT: &str = "#_parent";
 pub const SCXML_TARGET_INVOKE_ID_PREFIX: &str = "#_";
 
 /// Shortcut for SCXML I/O Processors type
-pub const SCXML_TYPE: &str = "scxml";
+pub const SCXML_EVENT_PROCESSOR_SHORT_TYPE: &str = "scxml";
 
 #[derive(Debug, Default)]
 pub struct ScxmlEventIOProcessor {
@@ -48,7 +48,7 @@ impl ScxmlEventIOProcessor {
         info!("Scxml Event Processor starting");
 
         ScxmlEventIOProcessor {
-            location: "scxml-processor".to_string(),
+            location: SCXML_TARGET_SESSION_ID_PREFIX.to_string(),
             handle: EventIOProcessorHandle::new(),
         }
     }
@@ -58,20 +58,22 @@ impl ScxmlEventIOProcessor {
         global_data_lock: &mut GlobalDataLock,
         session_id: SessionId,
         event: Event,
-    ) {
+    ) -> bool {
         match &global_data_lock.executor {
             None => {
                 panic!("Executor not available");
             }
             Some(executor) => {
-                info!("Send '{}' to Session {}", event, session_id);
-                match executor.send_to_session(session_id, event) {
+                info!("Send '{}' to Session #{}", event, session_id);
+                match executor.send_to_session(session_id, event.clone()) {
                     Ok(_) => {
                         // TODO
+                        true
                     }
                     Err(error) => {
                         error!("Can't send to session {}. {}", session_id, error);
-                        global_data_lock.enqueue_internal(Event::error_communication());
+                        global_data_lock.enqueue_internal(Event::error_communication(&event));
+                        false
                     }
                 }
             }
@@ -79,11 +81,11 @@ impl ScxmlEventIOProcessor {
     }
 }
 
-const TYPES: &[&str] = &[SCXML_EVENT_PROCESSOR, SCXML_TYPE];
+const TYPES: &[&str] = &[SCXML_EVENT_PROCESSOR, SCXML_EVENT_PROCESSOR_SHORT_TYPE];
 
 impl EventIOProcessor for ScxmlEventIOProcessor {
     fn get_location(&self, id: SessionId) -> String {
-        format!("{}/{}", self.location, id)
+        format!("{}{}", self.location, id)
     }
 
     /// Returns the type of this processor.
@@ -117,9 +119,9 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
     /// <li>#_invokeid. If the target is the special term '#_invokeid', where invokeid is the invokeid of an SCXML session that the sending session has created by <invoke>, the Processor must add the event to the external queue of that session. See 6.4 <invoke> for details.</li>
     /// <li>If neither the 'target' nor the 'targetexpr' attribute is specified, the SCXML Processor must add the event to the external event queue of the sending session.</li>
     /// </ul>
-    fn send(&mut self, global: &GlobalDataAccess, target: &str, mut event: Event) {
+    fn send(&mut self, global: &GlobalDataAccess, target: &str, mut event: Event) -> bool {
         let mut global_lock = global.lock();
-        event.origin_type = Some(SCXML_TYPE.to_string());
+        event.origin_type = Some(SCXML_EVENT_PROCESSOR.to_string());
         if event.origin.is_none() {
             event.origin = Some(self.get_location(global_lock.session_id).to_string());
         }
@@ -128,15 +130,16 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
         match target {
             "" => {
                 global_lock.externalQueue.enqueue(Box::new(event));
+                true
             }
             SCXML_TARGET_INTERNAL => {
                 event.etype = EventType::internal;
-
                 global_lock.enqueue_internal(event);
+                true
             }
             SCXML_TARGET_PARENT => {
                 let sid = global_lock.parent_session_id.unwrap();
-                self.send_to_session(&mut global_lock, sid, event);
+                self.send_to_session(&mut global_lock, sid, event)
             }
             _ => {
                 // W3C: If the sending SCXML session specifies a session that does not exist or is inaccessible,
@@ -145,15 +148,17 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                     match target.get(SCXML_TARGET_SESSION_ID_PREFIX.len()..) {
                         None => {
                             error!("Send target '{}' has wrong format.", target);
-                            global_lock.enqueue_internal(Event::error_communication());
+                            global_lock.enqueue_internal(Event::error_communication(&event));
+                            false
                         }
                         Some(session_id_s) => match session_id_s.parse::<SessionId>() {
                             Ok(session_id) => {
-                                self.send_to_session(&mut global_lock, session_id, event);
+                                self.send_to_session(&mut global_lock, session_id, event)
                             }
                             Err(_err) => {
                                 error!("Send target '{}' has wrong format.", target);
-                                global_lock.enqueue_internal(Event::error_communication());
+                                global_lock.enqueue_internal(Event::error_communication(&event));
+                                false
                             }
                         },
                     }
@@ -161,7 +166,8 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                     match target.get(SCXML_TARGET_INVOKE_ID_PREFIX.len()..) {
                         None => {
                             error!("Send target '{}' has wrong format.", target);
-                            global_lock.enqueue_internal(Event::error_communication());
+                            global_lock.enqueue_internal(Event::error_communication(&event));
+                            false
                         }
                         Some(invokeid) => {
                             let session_id = match global_lock.child_sessions.get(invokeid) {
@@ -170,17 +176,22 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                                         "InvokeId of target {} '{}' is not available.",
                                         invokeid, target
                                     );
-                                    global_lock.enqueue_internal(Event::error_communication());
-                                    return;
+                                    global_lock
+                                        .enqueue_internal(Event::error_communication(&event));
+                                    return false;
                                 }
                                 Some(session) => session.session_id,
                             };
-                            self.send_to_session(&mut global_lock, session_id, event);
+                            self.send_to_session(&mut global_lock, session_id, event)
                         }
                     }
                 } else {
-                    // TODO: Clarify the case, that the format is illegal.
-                    global_lock.enqueue_internal(Event::error_communication());
+                    // W3C says:
+                    // If the value ... is not supported or invalid, the Processor MUST place the
+                    // error error.execution on the internal event queue.
+                    global_lock
+                        .enqueue_internal(Event::error_execution(&event.sendid, &event.invoke_id));
+                    false
                 }
             }
         }

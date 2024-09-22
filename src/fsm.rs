@@ -5,7 +5,7 @@
 #![allow(non_camel_case_types)]
 #![allow(clippy::doc_lazy_continuation)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
 use std::ops::DerefMut;
@@ -13,7 +13,7 @@ use std::slice::Iter;
 use std::str::FromStr;
 use std::string::ToString;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, SendError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{fmt, thread};
@@ -22,10 +22,12 @@ use std::{println as debug, println as info, println as error};
 
 #[cfg(not(test))]
 use log::{debug, error, info};
+use timer::Guard;
 
 use crate::datamodel::{
     Data, DataStore, Datamodel, GlobalDataAccess, NullDatamodel, NULL_DATAMODEL, NULL_DATAMODEL_LC,
-    SCXML_TYPE,
+    SCXML_INVOKE_TYPE, SCXML_INVOKE_TYPE_SHORT, SESSION_ID_VARIABLE_NAME,
+    SESSION_NAME_VARIABLE_NAME,
 };
 #[cfg(feature = "ECMAScript")]
 use crate::ecma_script_datamodel::{ECMAScriptDatamodel, ECMA_SCRIPT_LC};
@@ -34,14 +36,19 @@ use crate::executable_content::ExecutableContent;
 use crate::fsm::BindingType::{Early, Late};
 use crate::fsm_executor::FsmExecutor;
 use crate::get_global;
+use crate::scxml_event_io_processor::{
+    SCXML_EVENT_PROCESSOR_SHORT_TYPE, SCXML_TARGET_SESSION_ID_PREFIX,
+};
 #[cfg(feature = "Trace")]
 use crate::tracer::{DefaultTracer, TraceMode, Tracer};
 
 /// Platform specific event to cancel the current session.
 pub const EVENT_CANCEL_SESSION: &str = "error.platform.cancel";
-pub const INTERNAL_INTERNAL_ARRIVED: &str = "event.internal";
+pub const EVENT_DONE_INVOKE_PREFIX: &str = "done.invoke.";
 
-static PLATFORM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
+pub static PLATFORM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+pub static THREAD_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 /// Starts the FSM inside a worker thread.
 ///
@@ -93,22 +100,26 @@ pub fn start_fsm_with_data_and_finish_mode(
         FinishMode::NOTHING => {}
     }
 
-    executor
-        .state
-        .lock()
-        .unwrap()
-        .sessions
-        .insert(session_id, session.clone());
+    let options = {
+        let mut execute_state = executor.state.lock().unwrap();
+
+        execute_state.sessions.insert(session_id, session.clone());
+
+        execute_state.datamodel_options.clone()
+    };
 
     let global_data = session.global_data.clone();
 
     let thread = thread::Builder::new()
-        .name("fsm_interpret".to_string())
+        .name(format!(
+            "fsm_{}",
+            THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
         .spawn(move || {
             info!("SM starting...");
             {
-                let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &vt);
-
+                let mut datamodel =
+                    create_datamodel(sm.datamodel.as_str(), global_data, &vt, &options);
                 {
                     let mut global = get_global!(datamodel);
                     global.externalQueue = externalQueue;
@@ -117,10 +128,20 @@ pub fn start_fsm_with_data_and_finish_mode(
                         Option::map(sm.caller_invoke_id.as_ref(), |x| x.clone());
                     global.parent_session_id = sm.parent_session_id;
                     global.executor = Some(executor);
-                }
 
-                for val in data_copy {
-                    datamodel.set(val.name.as_str(), val.value.clone());
+                    // W3C:
+                    // If the value of a key ... matches the 'id' of a <data> element
+                    // in the top-level data model of the invoked session, the SCXML Processor
+                    // MUST use the value of the key as the initial value of the corresponding
+                    // <data> element.
+                    if !data_copy.is_empty() {
+                        let root_state = sm.get_state_by_id_mut(sm.pseudo_root);
+                        for val in data_copy {
+                            if let Some(var) = root_state.data.get_mut(&val.name) {
+                                var.value = val.value.value.clone();
+                            }
+                        }
+                    }
                 }
                 sm.interpret(datamodel.deref_mut());
             }
@@ -651,7 +672,7 @@ impl ParamPair {
 pub struct Event {
     pub name: String,
     pub etype: EventType,
-    pub sendid: String,
+    pub sendid: Option<String>,
     pub origin: Option<String>,
     pub origin_type: Option<String>,
     pub invoke_id: Option<InvokeId>,
@@ -674,7 +695,7 @@ impl Event {
         Event {
             name: name.to_string(),
             etype: EventType::external,
-            sendid: "".to_string(),
+            sendid: None,
             origin: None,
             param_values: None,
             content: None,
@@ -685,14 +706,15 @@ impl Event {
 
     pub fn new(
         prefix: &str,
-        id: &String,
+        id: &str,
         data_params: Option<Vec<ParamPair>>,
         data_content: Option<String>,
+        event_type: EventType,
     ) -> Event {
         Event {
             name: format!("{}{}", prefix, id),
-            etype: EventType::external,
-            sendid: "".to_string(),
+            etype: event_type,
+            sendid: None,
             origin: None,
             param_values: data_params,
             content: data_content,
@@ -706,20 +728,7 @@ impl Event {
         Event {
             name: format!("trace.{}.{}", t, if enable { "on" } else { "off" }),
             etype: EventType::external,
-            sendid: "".to_string(),
-            origin: None,
-            param_values: None,
-            content: None,
-            invoke_id: None,
-            origin_type: None,
-        }
-    }
-
-    pub fn platform_interval_event_arrived() -> Event {
-        Event {
-            name: INTERNAL_INTERNAL_ARRIVED.to_string(),
-            etype: EventType::platform,
-            sendid: "".to_string(),
+            sendid: None,
             origin: None,
             param_values: None,
             content: None,
@@ -732,7 +741,7 @@ impl Event {
         Event {
             name: format!("error.{}", name),
             etype: EventType::platform,
-            sendid: "".to_string(),
+            sendid: None,
             origin: None,
             param_values: None,
             content: None,
@@ -742,30 +751,44 @@ impl Event {
     }
 
     /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
-    pub fn error_execution() -> Event {
+    pub fn error_execution_with_event(event: &Event) -> Event {
         Event {
             name: "error.execution".to_string(),
             etype: EventType::platform,
-            sendid: "".to_string(),
+            sendid: event.sendid.clone(),
+            origin: event.origin.clone(),
+            param_values: None,
+            content: None,
+            invoke_id: event.invoke_id.clone(),
+            origin_type: event.origin_type.clone(),
+        }
+    }
+
+    /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
+    pub fn error_execution(send_id: &Option<String>, invoke_id: &Option<InvokeId>) -> Event {
+        Event {
+            name: "error.execution".to_string(),
+            etype: EventType::platform,
+            sendid: send_id.clone(),
             origin: None,
             param_values: None,
             content: None,
-            invoke_id: None,
+            invoke_id: invoke_id.clone(),
             origin_type: None,
         }
     }
 
     /// W3C: Indicates that an error has occurred while trying to communicate with an external entity.
-    pub fn error_communication() -> Event {
+    pub fn error_communication(event: &Event) -> Event {
         Event {
             name: "error.communication".to_string(),
             etype: EventType::platform,
-            sendid: "".to_string(),
-            origin: None,
+            sendid: event.sendid.clone(),
+            origin: event.origin.clone(),
             param_values: None,
             content: None,
-            invoke_id: None,
-            origin_type: None,
+            invoke_id: event.invoke_id.clone(),
+            origin_type: event.origin_type.clone(),
         }
     }
 
@@ -861,10 +884,11 @@ pub struct Invoke {
     pub autoforward: bool,
 
     /// *W3C says*:
-    /// Executable content to massage the data returned from the invoked component. Occurs 0 or 1 times. See 6.5 \<finalize}> for details.
+    /// Executable content to handle the data returned from the invoked component.
+    /// Occurs 0 or 1 times. See 6.5 \<finalize}> for details.
     pub finalize: ExecutableContentId,
 
-    /// Generated invokeId (identical to "id" if specified.
+    /// Generated invokeId (identical to "id" if specified).
     pub invoke_id: String,
 
     pub parent_state_name: String,
@@ -953,6 +977,10 @@ pub struct GlobalData {
 
     /// Will contain after execution the final configuration, if set before.
     pub final_configuration: Option<Vec<String>>,
+    pub environment: DataStore,
+
+    /// Stores any delayed send (with a "sendid"), Key: sendid
+    pub delayed_send: HashMap<String, Guard>,
 }
 
 impl GlobalData {
@@ -970,14 +998,13 @@ impl GlobalData {
             parent_session_id: None,
             session_id: 0,
             final_configuration: None,
+            environment: DataStore::new(),
+            delayed_send: HashMap::new(),
         }
     }
 
     pub fn enqueue_internal(&mut self, event: Event) {
         self.internalQueue.enqueue(event);
-        // In case Fsm wait for external queue, wake it up
-        self.externalQueue
-            .enqueue(Box::new(Event::platform_interval_event_arrived()));
     }
 }
 
@@ -998,28 +1025,33 @@ pub struct ScxmlSession {
     pub sender: Sender<Box<Event>>,
     /// global_data should be access after the FSM is finished to avoid deadlocks.
     pub global_data: GlobalDataAccess,
+    /// Doc-id of the Invoke element that triggered this session.
+    /// InvokeIds are generated if not specified, to identify the invoke element, the doc-id
+    /// is used.
+    pub invoke_doc_id: DocumentId,
+    /// State of the invoke or 0.
+    pub state_id: Option<StateId>,
+}
+
+impl Debug for ScxmlSession {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScxmlSession")
+            .field("session_id", &self.session_id)
+            .field("inv_doc_id", &self.invoke_doc_id)
+            .field("state_id", &self.state_id)
+            .finish()
+    }
 }
 
 impl ScxmlSession {
-    pub fn new(
-        id: SessionId,
-        jh: JoinHandle<()>,
-        sender: Sender<Box<Event>>,
-        global_data: GlobalDataAccess,
-    ) -> ScxmlSession {
-        ScxmlSession {
-            session_id: id,
-            session_thread: Some(jh),
-            sender,
-            global_data,
-        }
-    }
     pub fn new_without_join_handle(id: SessionId, sender: Sender<Box<Event>>) -> ScxmlSession {
         ScxmlSession {
             session_id: id,
             session_thread: None,
             sender,
             global_data: GlobalDataAccess::new(),
+            invoke_doc_id: 0,
+            state_id: None,
         }
     }
 }
@@ -1031,6 +1063,8 @@ impl Clone for ScxmlSession {
             session_thread: None,
             sender: self.sender.clone(),
             global_data: self.global_data.clone(),
+            state_id: self.state_id,
+            invoke_doc_id: self.invoke_doc_id,
         }
     }
 
@@ -1038,6 +1072,8 @@ impl Clone for ScxmlSession {
         self.session_id = source.session_id;
         self.session_thread = None;
         self.sender = source.sender.clone();
+        self.state_id = source.state_id;
+        self.invoke_doc_id = source.invoke_doc_id;
     }
 }
 
@@ -1049,7 +1085,6 @@ pub struct Fsm {
     #[cfg(feature = "Trace")]
     pub tracer: Box<dyn Tracer>,
     pub datamodel: String,
-
     pub binding: BindingType,
     pub version: String,
     pub statesNames: StateNameMap,
@@ -1078,6 +1113,8 @@ pub struct Fsm {
     pub timer: timer::Timer,
 
     pub generate_id_count: u32,
+
+    pub print_transitions: bool,
 }
 
 impl Default for Fsm {
@@ -1150,26 +1187,7 @@ impl Fsm {
             executableContent: HashMap::new(),
             timer: timer::Timer::new(),
             generate_id_count: 0,
-        }
-    }
-
-    pub fn send_to_session(
-        &self,
-        session_id: SessionId,
-        datamodel: &mut dyn Datamodel,
-        event: Event,
-    ) -> Result<(), SendError<Box<Event>>> {
-        match &datamodel.global().lock().executor {
-            None => {
-                error!("Send: Executor not available");
-                Err(SendError(Box::new(event)))
-            }
-            Some(executor) => match executor.get_session_sender(session_id) {
-                None => {
-                    todo!("Handling of unknown session")
-                }
-                Some(sender) => sender.send(Box::new(event)),
-            },
+            print_transitions: true,
         }
     }
 
@@ -1239,6 +1257,20 @@ impl Fsm {
         }
     }
 
+    /// Implements variant "initializeDataModel(datamodel, doc)" from W3C.
+    fn initialize_data_models_recursive(
+        &mut self,
+        datamodel: &mut dyn Datamodel,
+        state_id: StateId,
+        set_data: bool,
+    ) {
+        datamodel.initializeDataModel(self, state_id, set_data);
+
+        for child_state in self.getChildStates(state_id).iterator() {
+            self.initialize_data_models_recursive(datamodel, *child_state, set_data);
+        }
+    }
+
     /// *W3C says*:
     /// The purpose of this procedure is to initialize the interpreter and to start processing.
     ///
@@ -1282,17 +1314,24 @@ impl Fsm {
         self.expandScxmlSource();
         {
             datamodel.clear();
+
+            // Initialize session variables "_name" and "_sessionid"
+
+            let session_id = datamodel.global().lock().session_id;
+            datamodel
+                .initialize_read_only(SESSION_ID_VARIABLE_NAME, session_id.to_string().as_str());
+            datamodel.initialize_read_only(SESSION_NAME_VARIABLE_NAME, self.name.as_str());
+
             {
                 let mut gd = get_global!(datamodel);
                 gd.internalQueue.clear();
                 gd.historyValue.clear();
                 gd.running = true;
             }
-            if self.binding == BindingType::Early {
-                datamodel.initializeDataModel(self, self.pseudo_root);
-            }
 
             datamodel.implement_mandatory_functionality(self);
+
+            self.initialize_data_models_recursive(datamodel, self.pseudo_root, self.binding == BindingType::Early);
         }
         self.executeGlobalScriptElement(datamodel);
 
@@ -1425,6 +1464,13 @@ impl Fsm {
         #[cfg(feature = "Trace_Method")]
         self.tracer.enter_method("mainEventLoop");
 
+        let caller_invoke_id = {
+            match &self.caller_invoke_id {
+                None => "".to_string(),
+                Some(cid) => cid.clone(),
+            }
+        };
+
         while get_global!(datamodel).running {
             let mut enabledTransitions;
             let mut macrostepDone = false;
@@ -1465,7 +1511,7 @@ impl Fsm {
             for sid in sortedStatesToInvoke.iterator() {
                 let state = self.get_state_by_id(*sid);
                 for inv in state.invoke.sort(&Fsm::invoke_document_order).iterator() {
-                    self.invoke(datamodel, inv);
+                    self.invoke(datamodel, *sid, inv);
                 }
             }
 
@@ -1488,7 +1534,40 @@ impl Fsm {
                 // but here we assume it’s a special event we receive
                 #[cfg(feature = "Trace_Method")]
                 self.tracer.enter_method("externalQueue.dequeue");
-                externalEvent = externalQueue_receiver.lock().unwrap().recv().unwrap();
+                loop {
+                    let externalEventTmp = externalQueue_receiver.lock().unwrap().recv().unwrap();
+                    if externalEventTmp.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
+                        externalEvent = externalEventTmp;
+                        break;
+                    }
+                    if let Some(invoke_id) = &externalEventTmp.invoke_id {
+                        if caller_invoke_id.ne(invoke_id) {
+                            // W3C says:
+                            //    Once it cancels the invoked session, the Processor MUST ignore any events
+                            //    it receives from that session. In particular it MUST NOT not insert them
+                            //    into the external event queue of the invoking session.
+                            // Check if the session is active.
+                            if get_global!(datamodel)
+                                .child_sessions
+                                .contains_key(invoke_id)
+                            {
+                                externalEvent = externalEventTmp;
+                                break;
+                            } else {
+                                debug!(
+                                    "Ignore event {} from invoke {}",
+                                    externalEventTmp.name, invoke_id
+                                );
+                            }
+                        } else {
+                            externalEvent = externalEventTmp;
+                            break;
+                        }
+                    } else {
+                        externalEvent = externalEventTmp;
+                        break;
+                    }
+                }
                 #[cfg(feature = "Trace_Method")]
                 self.tracer.exit_method("externalQueue.dequeue");
                 #[cfg(feature = "Trace_Event")]
@@ -1497,29 +1576,39 @@ impl Fsm {
                     get_global!(datamodel).running = false;
                     continue;
                 }
-                if externalEvent.name.eq(INTERNAL_INTERNAL_ARRIVED) {
-                    // Some internal event arrived
-                    continue;
+
+                if externalEvent.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
+                    if let Some(invoke_id) = &externalEvent.invoke_id {
+                        get_global!(datamodel).child_sessions.remove(invoke_id);
+                    }
                 }
             }
             let mut toFinalize: Vec<ExecutableContentId> = Vec::new();
             let mut toForward: Vec<InvokeId> = Vec::new();
             {
-                let invokeId = match externalEvent.invoke_id {
-                    None => "".to_string(),
-                    Some(ref id) => id.clone(),
-                };
-                for sid in get_global!(datamodel).configuration.iterator() {
-                    let state = self.get_state_by_id(*sid);
-                    for inv in state.invoke.iterator() {
-                        if inv.invoke_id == invokeId {
-                            toFinalize.push(inv.finalize);
-                        }
-                        if inv.autoforward {
-                            toForward.push(inv.invoke_id.clone());
+                match externalEvent.invoke_id {
+                    None => {}
+                    Some(ref invokeId) => {
+                        match get_global!(datamodel).child_sessions.get(invokeId) {
+                            None => {}
+                            Some(session) => {
+                                // Get state of invokeid
+                                if let Some(state_id) = session.state_id {
+                                    let invoke_doc_id = session.invoke_doc_id;
+                                    let state = self.get_state_by_id(state_id);
+                                    for inv in state.invoke.iterator() {
+                                        if inv.doc_id == invoke_doc_id {
+                                            toFinalize.push(inv.finalize);
+                                        }
+                                        if inv.autoforward {
+                                            toForward.push(invokeId.clone());
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                }
+                };
             }
             datamodel.set_event(&externalEvent);
             for finalizeContentId in toFinalize {
@@ -1584,40 +1673,44 @@ impl Fsm {
     fn exitInterpreter(&mut self, datamodel: &mut dyn Datamodel) {
         let statesToExit;
         {
-            let mut global = get_global!(datamodel);
-
-            if global.final_configuration.is_some() {
-                let mut fc = Vec::new();
-                for sid in global.configuration.iterator() {
-                    fc.push(self.get_state_by_id(*sid).name.clone());
+            {
+                let mut global = get_global!(datamodel);
+                if global.final_configuration.is_some() {
+                    let mut fc = Vec::new();
+                    for sid in global.configuration.iterator() {
+                        fc.push(self.get_state_by_id(*sid).name.clone());
+                    }
+                    let _ = global.final_configuration.insert(fc);
                 }
-                let _ = global.final_configuration.insert(fc);
+                statesToExit = global
+                    .configuration
+                    .toList()
+                    .sort(&|s1, s2| self.state_exit_order(s1, s2));
             }
 
-            statesToExit = global
-                .configuration
-                .toList()
-                .sort(&|s1, s2| self.state_exit_order(s1, s2));
+            let mut session_id_list = Vec::new();
+            for session in get_global!(datamodel).child_sessions.values() {
+                session_id_list.push(session.session_id);
+            }
+            if !session_id_list.is_empty() {
+                for session_id in session_id_list {
+                    datamodel.send(
+                        SCXML_EVENT_PROCESSOR_SHORT_TYPE,
+                        format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, session_id).as_str(),
+                        Event::new_simple(EVENT_CANCEL_SESSION),
+                    );
+                }
+            }
         }
         for sid in statesToExit.iterator() {
             let mut content: Vec<ExecutableContentId> = Vec::new();
-            let mut invokes: Vec<Invoke> = Vec::new();
             {
                 let s = self.get_state_by_id(*sid);
-                if s.onexit != 0 {
-                    content.push(s.onexit);
-                }
-                for inv in s.invoke.iterator() {
-                    invokes.push(inv.clone());
-                }
+                content.extend_from_slice(s.onexit.as_slice());
             }
             for ct in content {
                 self.executeContent(datamodel, ct);
             }
-            for inv in invokes {
-                self.cancelInvoke(&inv)
-            }
-
             get_global!(datamodel).configuration.delete(sid);
             {
                 let s = self.get_state_by_id(*sid);
@@ -1635,7 +1728,6 @@ impl Fsm {
     /// the id generated in that session when the \<invoke\> was executed.
     #[allow(non_snake_case)]
     fn returnDoneEvent(&mut self, _done_data: &Option<DoneData>, datamodel: &mut dyn Datamodel) {
-        // TODO. Currently no "sender" is set by the calling code.
         let caller_invoke_id;
         let parent_session_id;
         {
@@ -1653,14 +1745,20 @@ impl Fsm {
                         panic!("Internal Error: Caller-Invoke-Id not available but Parent-Session-Id is set.");
                     }
                     Some(invoke_id) => {
-                        // TODO: Evaluate done_data
-                        let mut event = Event::new("done.invoke.", &invoke_id, None, None);
+                        // TODO: Evaluate done_data, EventType::external ?
+                        let mut event = Event::new(
+                            EVENT_DONE_INVOKE_PREFIX,
+                            &invoke_id,
+                            None,
+                            None,
+                            EventType::external,
+                        );
                         event.invoke_id = Some(invoke_id);
-                        if let Err(_e) = self.send_to_session(session_id, datamodel, event) {
-                            #[cfg(feature = "Trace")]
-                            self.tracer
-                                .trace(format!("Failed to send 'done.invoke'. {}", _e).as_str());
-                        }
+                        datamodel.send(
+                            SCXML_EVENT_PROCESSOR_SHORT_TYPE,
+                            format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, session_id).as_str(),
+                            event,
+                        );
                     }
                 }
             }
@@ -1793,7 +1891,7 @@ impl Fsm {
                     self.transition_document_order(t1, t2)
                 });
                 for t in transition {
-                    if (!t.events.is_empty()) && t.nameMatch(&event.name) {
+                    if (!t.events.is_empty()) && t.nameMatch(event.name.as_str()) {
                         condT.push(t.id);
                     }
                 }
@@ -1834,7 +1932,18 @@ impl Fsm {
     /// transition. Note that targetless transitions have empty exit sets and thus do not conflict with
     /// any other transitions.
     ///
-    /// We start with a list of enabledTransitions and produce a conflict-free list of filteredTransitions. For each t1 in enabledTransitions, we test it against all t2 that are already selected in filteredTransitions. If there is a conflict, then if t1's source state is a descendant of t2's source state, we prefer t1 and say that it preempts t2 (so we we make a note to remove t2 from filteredTransitions). Otherwise, we prefer t2 since it was selected in an earlier state in document order, so we say that it preempts t1. (There's no need to do anything in this case since t2 is already in filteredTransitions. Furthermore, once one transition preempts t1, there is no need to test t1 against any other transitions.) Finally, if t1 isn't preempted by any transition in filteredTransitions, remove any transitions that it preempts and add it to that list.
+    /// We start with a list of enabledTransitions and produce a conflict-free list of filteredTransitions.
+    /// For each t1 in enabledTransitions, we test it against all t2 that are already selected in
+    /// filteredTransitions. If there is a conflict, then if t1's source state is a descendant of
+    /// t2's source state, we prefer t1 and say that it preempts t2
+    /// (so we we make a note to remove t2 from filteredTransitions).
+    /// Otherwise, we prefer t2 since it was selected in an earlier state in document order,
+    /// so we say that it preempts t1.
+    /// (There's no need to do anything in this case since t2 is already in filteredTransitions.
+    /// Furthermore, once one transition preempts t1, there is no need to test t1 against any other
+    /// transitions.)
+    /// Finally, if t1 isn't preempted by any transition in filteredTransitions, remove any
+    /// transitions that it preempts and add it to that list.
     /// ```ignore
     /// function removeConflictingTransitions(enabledTransitions):
     ///     filteredTransitions = new OrderedSet()
@@ -1912,6 +2021,21 @@ impl Fsm {
     ) {
         #[cfg(feature = "Trace_Method")]
         self.tracer.enter_method("microstep");
+        if self.print_transitions && enabledTransitions.size() > 0 {
+            if enabledTransitions.size() > 1 {
+                info!("Enabled Transitions:");
+                for t in enabledTransitions.iterator() {
+                    if let Some(transition) = self.transitions.get(t) {
+                        info!("\t{}", transition);
+                    }
+                }
+            } else {
+                let t = enabledTransitions.head();
+                if let Some(transition) = self.transitions.get(t) {
+                    info!("Enabled Transition {}", transition);
+                }
+            }
+        }
         self.exitStates(datamodel, enabledTransitions);
         self.executeTransitionContent(datamodel, enabledTransitions);
         self.enterStates(datamodel, enabledTransitions);
@@ -1921,9 +2045,19 @@ impl Fsm {
 
     /// *W3C says*:
     /// # procedure exitStates(enabledTransitions)
-    /// Compute the set of states to exit. Then remove all the states on statesToExit from the set of states that will have invoke processing done at the start of the next macrostep. (Suppose macrostep M1 consists of microsteps m11 and m12. We may enter state s in m11 and exit it in m12. We will add s to statesToInvoke in m11, and must remove it in m12. In the subsequent macrostep M2, we will apply invoke processing to all states that were entered, and not exited, in M1.) Then convert statesToExit to a list and sort it in exitOrder.
+    /// Compute the set of states to exit. Then remove all the states on statesToExit from the set
+    /// of states that will have invoke processing done at the start of the next macrostep.
+    /// (Suppose macrostep M1 consists of microsteps m11 and m12. We may enter state s in m11 and
+    /// exit it in m12. We will add s to statesToInvoke in m11, and must remove it in m12. In the
+    /// subsequent macrostep M2, we will apply invoke processing to all states that were entered,
+    /// and not exited, in M1.) Then convert statesToExit to a list and sort it in exitOrder.
     ///
-    /// For each state s in the list, if s has a deep history state h, set the history value of h to be the list of all atomic descendants of s that are members in the current configuration, else set its value to be the list of all immediate children of s that are members of the current configuration. Again for each state s in the list, first execute any onexit handlers, then cancel any ongoing invocations, and finally remove s from the current configuration.
+    /// For each state s in the list, if s has a deep history state h, set the history value of h
+    /// to be the list of all atomic descendants of s that are members in the current configuration,
+    /// else set its value to be the list of all immediate children of s that are members of the
+    /// current configuration. Again for each state s in the list, first execute any onexit
+    /// handlers, then cancel any ongoing invocations, and finally remove s from the current
+    /// configuration.
     ///
     /// ```ignore
     /// procedure exitStates(enabledTransitions):
@@ -1992,25 +2126,36 @@ impl Fsm {
         get_global!(datamodel).historyValue.put_all(&ahistory);
 
         for sid in statesToExitSorted.iterator() {
-            let onExitId;
-            let mut invokeList: List<InvokeId> = List::new();
+            // Use the document-id of Invoke to identify sessions to cancel.
+            let mut invoke_doc_ids = HashSet::new();
+            let mut exitList: List<ExecutableContentId> = List::new();
             {
                 let s = self.get_state_by_id(*sid);
-
                 #[cfg(feature = "Trace_State")]
                 self.tracer.trace_exit_state(s);
-
-                onExitId = s.onexit;
                 for inv in s.invoke.iterator() {
-                    invokeList.push(inv.invoke_id.clone());
+                    invoke_doc_ids.insert(inv.doc_id);
+                }
+                for ec in &s.onexit {
+                    exitList.push(*ec);
                 }
             }
-            if onExitId != 0 {
-                self.executeContent(datamodel, onExitId);
+            if !invoke_doc_ids.is_empty() {
+                let mut session_ids = Vec::new();
+                for (invoke_id, session) in &get_global!(datamodel).child_sessions {
+                    if invoke_doc_ids.contains(&session.invoke_doc_id) {
+                        session_ids.push((invoke_id.clone(), session.session_id));
+                    }
+                }
+                for (invoke_id, session_id) in &session_ids {
+                    self.cancelInvoke(datamodel, invoke_id, *session_id);
+                }
             }
-            for invokeId in invokeList.iterator() {
-                self.cancelInvokeId(invokeId.clone());
+
+            for ec in exitList.iterator() {
+                self.executeContent(datamodel, *ec);
             }
+
             get_global!(datamodel).configuration.delete(sid)
         }
         #[cfg(feature = "Trace_Method")]
@@ -2100,12 +2245,12 @@ impl Fsm {
                 }
             }
             if to_init != 0 {
-                datamodel.initializeDataModel(self, to_init);
+                datamodel.initializeDataModel(self, to_init, true );
             }
             let mut exe = Vec::new();
             {
                 let state_s: &State = self.get_state_by_id(*s);
-                exe.push(state_s.onentry);
+                exe.extend_from_slice(state_s.onentry.as_slice());
                 if statesForDefaultEntry.isMember(s) && state_s.initial > 0 {
                     exe.push(self.get_transition_by_id(state_s.initial).content);
                 }
@@ -2143,7 +2288,14 @@ impl Fsm {
                     };
                     self.enqueue_internal(
                         datamodel,
-                        Event::new("done.state.", &parentS.name, param_values, content),
+                        // TODO: EventType::external ?
+                        Event::new(
+                            "done.state.",
+                            &parentS.name,
+                            param_values,
+                            content,
+                            EventType::external,
+                        ),
                     );
                     let stateParent = self.get_state_by_id(parent);
                     let grandparent: StateId = stateParent.parent;
@@ -2155,7 +2307,14 @@ impl Fsm {
                         let grandparentS = self.get_state_by_id(grandparent);
                         self.enqueue_internal(
                             datamodel,
-                            Event::new("done.state.", &grandparentS.name, None, None),
+                            // TODO: EventType::external ?
+                            Event::new(
+                                "done.state.",
+                                &grandparentS.name,
+                                None,
+                                None,
+                                EventType::external,
+                            ),
                         );
                     }
                 }
@@ -2259,7 +2418,6 @@ impl Fsm {
         #[cfg(feature = "Trace_Method")]
         self.tracer.trace_argument("transitions", &transitions);
         let mut statesToExit: OrderedSet<StateId> = OrderedSet::new();
-
         for tid in transitions.iterator() {
             let t = self.get_transition_by_id(*tid);
             if !t.target.is_empty() {
@@ -2797,7 +2955,11 @@ impl Fsm {
 
     #[allow(non_snake_case)]
     fn isCompoundStateOrScxmlElement(&self, sid: StateId) -> bool {
-        sid == self.pseudo_root || !self.get_state_by_id(sid).states.is_empty()
+        if sid == self.pseudo_root {
+            true
+        } else {
+            self.isCompoundState(sid)
+        }
     }
 
     #[allow(non_snake_case)]
@@ -2825,7 +2987,7 @@ impl Fsm {
         l
     }
 
-    fn invoke(&mut self, datamodel: &mut dyn Datamodel, inv: &Invoke) {
+    fn invoke(&mut self, datamodel: &mut dyn Datamodel, state_id: StateId, inv: &Invoke) {
         // W3C: if the evaluation of its arguments produces an error, the SCXML Processor must
         // terminate the processing of the element without further action.
 
@@ -2838,11 +3000,14 @@ impl Fsm {
                 }
             };
 
-        if type_name.eq("scxml") {
-            type_name = SCXML_TYPE.to_string();
+        if type_name.eq(SCXML_INVOKE_TYPE_SHORT) {
+            type_name = SCXML_INVOKE_TYPE.to_string();
         }
 
-        if (!type_name.is_empty()) && type_name.ne(SCXML_TYPE) {
+        if !(type_name.is_empty()
+            || (type_name.starts_with(SCXML_INVOKE_TYPE)
+                && type_name.len() <= (SCXML_INVOKE_TYPE.len() + 1)))
+        {
             error!("Unsupported <invoke> type {}", type_name);
             return;
         }
@@ -2880,8 +3045,11 @@ impl Fsm {
         let mut name_values: Vec<ParamPair> = Vec::new();
         for name in inv.name_list.as_slice() {
             match datamodel.get_by_location(name) {
-                None => {}
-                Some(value) => {
+                Err(_msg) => {
+                    // Error -> Abort
+                    return;
+                }
+                Ok(value) => {
                     name_values.push(ParamPair::new(name.as_str(), &value));
                 }
             }
@@ -2939,7 +3107,10 @@ impl Fsm {
         };
 
         match result {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.state_id = Some(state_id);
+                session.invoke_doc_id = inv.doc_id;
+
                 get_global!(datamodel)
                     .child_sessions
                     .insert(invokeId, session);
@@ -2951,17 +3122,22 @@ impl Fsm {
     }
 
     #[allow(non_snake_case)]
-    fn cancelInvokeId(&mut self, _inv: InvokeId) {
-        // TODO: we need a "invoke" concept!
-        // Send a cancel event to the thread/process.
-        // see isCancelEvent
-    }
-
-    #[allow(non_snake_case)]
-    fn cancelInvoke(&mut self, _inv: &Invoke) {
-        // TODO: we need a "invoke" concept!
-        // Send a cancel event to the thread/pricess.
-        // see isCancelEvent
+    fn cancelInvoke(
+        &mut self,
+        datamodel: &mut dyn Datamodel,
+        invoke_id: &InvokeId,
+        session_id: SessionId,
+    ) {
+        #[cfg(feature = "Trace_Method")]
+        self.tracer.enter_method("cancelInvoke");
+        get_global!(datamodel).child_sessions.remove(invoke_id);
+        datamodel.send(
+            SCXML_EVENT_PROCESSOR_SHORT_TYPE,
+            format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, session_id).as_str(),
+            Event::new_simple(EVENT_CANCEL_SESSION),
+        );
+        #[cfg(feature = "Trace_Method")]
+        self.tracer.exit_method("cancelInvoke");
     }
 
     /// *W3C says*:
@@ -3017,16 +3193,18 @@ impl Fsm {
         l
     }
 
-    pub fn schedule<F>(&self, delay_ms: i64, mut cb: F)
+    pub fn schedule<F>(&self, delay_ms: i64, mut cb: F) -> Option<Guard>
     where
         F: 'static + FnMut() + Send,
     {
         if delay_ms > 0 {
-            self.timer
-                .schedule_with_delay(chrono::Duration::milliseconds(delay_ms), cb)
-                .ignore();
+            Some(
+                self.timer
+                    .schedule_with_delay(chrono::Duration::milliseconds(delay_ms), cb),
+            )
         } else {
             cb();
+            None
         }
     }
 
@@ -3139,10 +3317,10 @@ pub struct State {
     pub history_type: HistoryType,
 
     /// The script that is executed if the state is entered. See W3c comments for \<onentry\> above.
-    pub onentry: ExecutableContentId,
+    pub onentry: Vec<ExecutableContentId>,
 
     /// The script that is executed if the state is left. See W3c comments for \<onexit\> above.
-    pub onexit: ExecutableContentId,
+    pub onexit: Vec<ExecutableContentId>,
 
     /// All transitions between sub-states.
     pub transitions: List<TransitionId>,
@@ -3168,8 +3346,8 @@ impl State {
             name: name.to_string(),
             initial: 0,
             states: vec![],
-            onentry: 0,
-            onexit: 0,
+            onentry: vec![],
+            onexit: vec![],
             transitions: List::new(),
             is_parallel: false,
             is_final: false,
@@ -3311,8 +3489,39 @@ impl Transition {
     }
 
     #[allow(non_snake_case)]
-    fn nameMatch(&self, name: &String) -> bool {
-        self.wildcard || self.events.contains(name)
+    /// W3C says:\
+    /// An event descriptor matches an event name if its string of tokens is an exact match or a prefix
+    /// of the set of tokens in the event's name. In all cases, the token matching is case sensitive.\
+    /// For example, a transition with an 'event' attribute of "error foo" will match event names
+    /// "error", "error.send", "error.send.failed", etc. (or "foo", "foo.bar" etc.) but would not
+    /// match events named "errors.my.custom", "errorhandler.mistake", "error.send" or "foobar".\
+    /// For compatibility with CCXML, and to make the prefix matching possibly more clear to a reader
+    /// of the SCXML document, an event descriptor MAY also end with the wildcard '.*', which matches
+    /// zero or more tokens at the end of the processed event's name. Note that a transition with
+    /// 'event' of "error", one with "error.", and one with "error.*" are functionally equivalent
+    /// since they are token prefixes of exactly the same set of event names.
+    ///
+    /// Implementation Note:
+    /// Terminating "." and ".*" are already stripped by the parser.
+    fn nameMatch(&self, name: &str) -> bool {
+        if self.wildcard {
+            true
+        } else {
+            for e in &self.events {
+                if name.starts_with(e) {
+                    if name.len() == e.len() {
+                        // Full match
+                        return true;
+                    } else if let Some(c) = name.chars().nth(e.len()) {
+                        // partial match, token needs to be terminated with "."
+                        if c == '.' {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -3320,6 +3529,7 @@ pub fn create_datamodel(
     name: &str,
     global_data: GlobalDataAccess,
     processors: &Vec<Box<dyn EventIOProcessor>>,
+    options: &HashMap<String, String>,
 ) -> Box<dyn Datamodel> {
     match name.to_lowercase().as_str() {
         // TODO: use some registration api to handle data models
@@ -3331,9 +3541,21 @@ pub fn create_datamodel(
                     ecma.io_processors.insert(t.to_string(), p.get_copy());
                 }
             }
+            for (key, value) in options {
+                ecma.set_option(key.as_str(), value.as_str());
+            }
             ecma
         }
-        NULL_DATAMODEL_LC => Box::new(NullDatamodel::new()),
+        NULL_DATAMODEL_LC => {
+            let mut null_dm = Box::new(NullDatamodel::new(global_data));
+            for p in processors {
+                for t in p.as_ref().get_types() {
+                    null_dm.io_processors.insert(t.to_string(), p.get_copy());
+                }
+            }
+
+            null_dm
+        }
         _ => panic!("Unsupported Data Model '{}'", name),
     }
 }
@@ -3430,6 +3652,7 @@ pub(crate) fn opt_vec_to_string<T: Display>(v: &Option<Vec<T>>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::mpsc::Sender;
 
     use crate::fsm::List;
@@ -3726,6 +3949,7 @@ mod tests {
 
     #[test]
     fn fsm_shall_exit() {
+        // init_logging();
         println!("Creating The SM:");
         let sm = scxml_reader::parse_from_xml(
             r"<scxml initial='Main' datamodel='ecmascript'>
@@ -3764,6 +3988,7 @@ mod tests {
         assert!(
             run_test_manual_with_send(
                 "fsm_shall_exit",
+                &HashMap::new(),
                 fsm,
                 &Vec::new(),
                 TraceMode::ALL,
@@ -3776,10 +4001,10 @@ mod tests {
                         Event {
                             name: "ab".to_string(),
                             etype: EventType::platform,
-                            sendid: "0".to_string(),
+                            sendid: Some("0".to_string()),
                             origin: None,
                             origin_type: None,
-                            invoke_id: Some(1.to_string()),
+                            invoke_id: None,
                             param_values: None,
                             content: None,
                         },
@@ -3789,10 +4014,10 @@ mod tests {
                         Event {
                             name: "exit".to_string(),
                             etype: EventType::platform,
-                            sendid: "0".to_string(),
+                            sendid: Some("0".to_string()),
                             origin: None,
                             origin_type: None,
-                            invoke_id: Some(2.to_string()),
+                            invoke_id: None,
                             param_values: None,
                             content: None,
                         },

@@ -4,6 +4,7 @@
 extern crate core;
 
 use log::error;
+use rfsm::ecma_script_datamodel::ECMA_STRICT_ARGUMENT;
 use std::io::{stdout, Write};
 use std::{io, process, thread, time};
 
@@ -11,6 +12,7 @@ use rfsm::fsm::{Event, EventType};
 use rfsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "Trace")]
 use rfsm::handle_trace;
+use rfsm::init_logging;
 use rfsm::scxml_reader::INCLUDE_PATH_ARGUMENT_OPTION;
 #[cfg(feature = "Trace")]
 use rfsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
@@ -18,14 +20,15 @@ use rfsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 /// Loads the specified FSM and prompts for Events.
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
-    #[cfg(feature = "EnvLog")]
-    env_logger::init();
+    init_logging();
 
     let (named_opt, final_args) = rfsm::get_arguments(&[
         #[cfg(feature = "Trace")]
         &TRACE_ARGUMENT_OPTION,
         #[cfg(feature = "xml")]
         &INCLUDE_PATH_ARGUMENT_OPTION,
+        #[cfg(feature = "boa_engine")]
+        &ECMA_STRICT_ARGUMENT,
     ]);
 
     #[cfg(feature = "Trace")]
@@ -39,6 +42,7 @@ async fn main() {
     let mut executor = FsmExecutor::new_with_io_processor().await;
     #[cfg(feature = "xml")]
     executor.set_include_paths_from_arguments(&named_opt);
+    executor.set_global_options_from_arguments(&named_opt);
 
     let mut session;
 
@@ -68,7 +72,6 @@ async fn main() {
 
     let mut line = String::new();
     let stdin = io::stdin();
-    let empty_str = "".to_string();
 
     loop {
         // let the FSM some time to process.
@@ -109,7 +112,7 @@ async fn main() {
                     let event = Box::new(Event {
                         name: line.clone(),
                         etype: EventType::platform,
-                        sendid: empty_str.clone(),
+                        sendid: None,
                         origin: None,
                         origin_type: None,
                         invoke_id: Some(1.to_string()),

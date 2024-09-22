@@ -1,5 +1,6 @@
 //! Defines the API used to access the data models.
 
+use lazy_static::lazy_static;
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
@@ -10,21 +11,43 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use log::error;
 #[cfg(not(test))]
 use log::info;
+use regex::Regex;
 
 use crate::event_io_processor::EventIOProcessor;
 use crate::fsm::{
-    CommonContent, Event, ExecutableContentId, Fsm, GlobalData, ParamPair, Parameter, StateId,
+    CommonContent, Event, ExecutableContentId, Fsm, GlobalData, InvokeId, ParamPair,
+    Parameter, StateId,
 };
+
+pub const DATAMODEL_OPTION_PREFIX: &str = "datamodel:";
 
 pub const NULL_DATAMODEL: &str = "NULL";
 pub const NULL_DATAMODEL_LC: &str = "null";
 
-pub const SCXML_TYPE: &str = "http://www.w3.org/TR/scxml/";
+pub const SCXML_INVOKE_TYPE: &str = "http://www.w3.org/TR/scxml";
+
+/// W3C: Processors MAY define short form notations as an authoring convenience
+/// (e.g., "scxml" as equivalent to http://www.w3.org/TR/scxml/).
+pub const SCXML_INVOKE_TYPE_SHORT: &str = "scxml";
 
 pub const SCXML_EVENT_PROCESSOR: &str = "http://www.w3.org/TR/scxml/#SCXMLEventProcessor";
 
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 pub const BASIC_HTTP_EVENT_PROCESSOR: &str = "http://www.w3.org/TR/scxml/#BasicHTTPEventProcessor";
+
+/// Name of system variable "_sessionid".\
+/// *W3C says*:\
+/// The SCXML Processor MUST bind the variable _sessionid at load time to the system-generated id
+/// for the current SCXML session. (This is of type NMTOKEN.) The Processor MUST keep the variable
+/// bound to this value until the session terminates.
+pub const SESSION_ID_VARIABLE_NAME: &str = "_sessionid";
+
+/// Name of system variable "_name".
+/// *W3C says*:\
+/// The SCXML Processor MUST bind the variable _name at load time to the value of the 'name'
+/// attribute of the \<scxml\> element. The Processor MUST keep the variable bound to this
+/// value until the session terminates.
+pub const SESSION_NAME_VARIABLE_NAME: &str = "_name";
 
 /// Name of system variable "_event" for events
 pub const EVENT_VARIABLE_NAME: &str = "_event";
@@ -115,13 +138,17 @@ pub trait Datamodel {
     /// Get the name of the data model as defined by the \<scxml\> attribute "datamodel".
     fn get_name(&self) -> &str;
 
-    /// Adds the "In" function.
+    /// Adds the "In" function.\
+    /// If needed, adds also "log" function and sets '_ioprocessors'.
     fn implement_mandatory_functionality(&mut self, fsm: &mut Fsm);
 
     /// Initialize the data model for one data-store.
     /// This method is called for the global data and for the data of each state.
     #[allow(non_snake_case)]
-    fn initializeDataModel(&mut self, fsm: &mut Fsm, state: StateId);
+    fn initializeDataModel(&mut self, fsm: &mut Fsm, state: StateId, set_data: bool);
+
+    /// Initialize a global read-only variable.
+    fn initialize_read_only(&mut self, name: &str, value: &str);
 
     /// Sets a global variable.
     fn set(&mut self, name: &str, data: Data);
@@ -130,13 +157,14 @@ pub trait Datamodel {
     fn set_event(&mut self, event: &Event);
 
     /// Execute an assign expression.
-    fn assign(&mut self, left_expr: &str, right_expr: &str);
+    /// Returns true if the assignment was correct.
+    fn assign(&mut self, left_expr: &str, right_expr: &str) -> bool;
 
     /// Gets a global variable by a location expression.\
     /// If the location is undefined or the location expression is invalid,
     /// "error.execute" shall be put inside the internal event queue.\
     /// See [internal_error_execution](Datamodel::internal_error_execution).
-    fn get_by_location(&mut self, location: &str) -> Option<Data>;
+    fn get_by_location(&mut self, location: &str) -> Result<Data, String>;
 
     /// Convenient function to retrieve a value that has an alternative expression-value.\
     /// If value_expression is empty, Ok(value) is returned (if empty or not). If the expression
@@ -151,17 +179,21 @@ pub trait Datamodel {
             Ok(value.to_string())
         } else {
             match self.execute(value_expression) {
-                None => {
+                Err(_msg) => {
                     // Error -> Abort
                     Err("execution failed".to_string())
                 }
-                Some(value) => Ok(value),
+                Ok(value) => Ok(value),
             }
         }
     }
 
     /// Get _ioprocessors.
     fn get_io_processors(&mut self) -> &mut HashMap<String, Box<dyn EventIOProcessor>>;
+
+    /// Send an event via io-processor.
+    /// Mainly here because of optimization reasons (spares copies).
+    fn send(&mut self, ioc_processor: &str, target: &str, event: Event) -> bool;
 
     fn get_mut(&mut self, name: &str) -> Option<&mut Data>;
 
@@ -175,15 +207,15 @@ pub trait Datamodel {
     /// If the script execution fails, "error.execute" shall be put
     /// inside the internal event queue.
     /// See [internal_error_execution](Datamodel::internal_error_execution).
-    fn execute(&mut self, script: &str) -> Option<String>;
+    fn execute(&mut self, script: &str) -> Result<String, String>;
 
     fn execute_for_each(
         &mut self,
         array_expression: &str,
         item: &str,
         index: &str,
-        execute_body: &mut dyn FnMut(&mut dyn Datamodel),
-    );
+        execute_body: &mut dyn FnMut(&mut dyn Datamodel) -> bool,
+    ) -> bool;
 
     /// *W3C says*:
     /// The set of operators in conditional expressions varies depending on the data model,
@@ -196,18 +228,30 @@ pub trait Datamodel {
     fn execute_condition(&mut self, script: &str) -> Result<bool, String>;
 
     #[allow(non_snake_case)]
-    fn executeContent(&mut self, fsm: &Fsm, contentId: ExecutableContentId);
+    fn executeContent(&mut self, fsm: &Fsm, contentId: ExecutableContentId) -> bool;
+
+    /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
+    fn internal_error_execution_with_event(&mut self, event: &Event) {
+        get_global!(self).enqueue_internal(Event::error_execution_with_event(event));
+    }
+
+    /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
+    fn internal_error_execution_for_event(
+        &mut self,
+        send_id: &Option<String>,
+        invoke_id: &Option<InvokeId>,
+    ) {
+        get_global!(self).enqueue_internal(Event::error_execution(send_id, invoke_id));
+    }
 
     /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
     fn internal_error_execution(&mut self) {
-        info!("enqueue error:execution");
-        get_global!(self).enqueue_internal(Event::error_execution());
+        get_global!(self).enqueue_internal(Event::error_execution(&None, &None));
     }
 
     /// W3C: Indicates that an error has occurred while trying to communicate with an external entity.
-    fn internal_error_communication(&mut self) {
-        info!("enqueue error:communication");
-        get_global!(self).enqueue_internal(Event::error_communication());
+    fn internal_error_communication(&mut self, event: &Event) {
+        get_global!(self).enqueue_internal(Event::error_communication(event));
     }
 
     fn evaluate_content(&mut self, content: &Option<CommonContent>) -> Option<String> {
@@ -218,16 +262,16 @@ pub trait Datamodel {
                     None => ct.content.clone(),
                     Some(expr) => {
                         match self.execute(expr.as_str()) {
-                            None => {
+                            Err(msg) => {
                                 // W3C:\
                                 // If the evaluation of 'expr' produces an error, the Processor must place
                                 // error.execution in the internal event queue and use the empty string as
                                 // the value of the <content> element.
-                                error!("content expr '{}' is invalid", expr);
+                                error!("content expr '{}' is invalid ({})", expr, msg);
                                 self.internal_error_execution();
                                 None
                             }
-                            Some(value) => Some(value),
+                            Ok(value) => Some(value),
                         }
                     }
                 }
@@ -242,30 +286,30 @@ pub trait Datamodel {
                 for param in params {
                     if !param.location.is_empty() {
                         match self.get_by_location(&param.location) {
-                            None => {
+                            Err(msg) => {
                                 // W3C:\
                                 // If the 'location' attribute does not refer to a valid location in
                                 // the data model, ..., the SCXML Processor must place the error
                                 // 'error.execution' on the internal event queue and must ignore the name
                                 // and value.
-                                error!("location of param {} is invalid", param);
-                                self.internal_error_execution();
+                                error!("location of param {} is invalid ({})", param, msg);
+                                // get_by_location already added "error.execution"
                             }
-                            Some(value) => {
+                            Ok(value) => {
                                 values.push(ParamPair::new_moved(param.name.clone(), value));
                             }
                         }
                     } else if !param.expr.is_empty() {
                         match self.execute(param.expr.as_str()) {
-                            None => {
+                            Err(msg) => {
                                 //  W3C:\
                                 // ...if the evaluation of the 'expr' produces an error, the SCXML
                                 // Processor must place the error 'error.execution' on the internal event
                                 // queue and must ignore the name and value.
-                                error!("expr of param {} is invalid", param);
+                                error!("expr of param {} is invalid ({})", param, msg);
                                 self.internal_error_execution();
                             }
-                            Some(value) => {
+                            Ok(value) => {
                                 values.push(ParamPair::new_moved(
                                     param.name.clone(),
                                     Data::new_moved(value),
@@ -309,13 +353,15 @@ pub trait Datamodel {
 pub struct NullDatamodel {
     pub global: GlobalDataAccess,
     pub io_processors: HashMap<String, Box<dyn EventIOProcessor>>,
+    pub state_name_to_id: HashMap<String, StateId>,
 }
 
 impl NullDatamodel {
-    pub fn new() -> NullDatamodel {
+    pub fn new(global_data: GlobalDataAccess) -> NullDatamodel {
         NullDatamodel {
-            global: GlobalDataAccess::new(),
+            global: global_data,
             io_processors: HashMap::new(),
+            state_name_to_id: HashMap::new(),
         }
     }
 }
@@ -333,12 +379,18 @@ impl Datamodel for NullDatamodel {
         NULL_DATAMODEL
     }
 
-    fn implement_mandatory_functionality(&mut self, _fsm: &mut Fsm) {
-        // TODO
+    fn implement_mandatory_functionality(&mut self, fsm: &mut Fsm) {
+        for state in fsm.states.as_slice() {
+            self.state_name_to_id.insert(state.name.clone(), state.id);
+        }
     }
 
     #[allow(non_snake_case)]
-    fn initializeDataModel(&mut self, _fsm: &mut Fsm, _dataState: StateId) {
+    fn initializeDataModel(&mut self, _fsm: &mut Fsm, _dataState: StateId, _set_data: bool) {
+        // nothing to do
+    }
+
+    fn initialize_read_only(&mut self, _name: &str, _value: &str) {
         // nothing to do
     }
 
@@ -350,16 +402,26 @@ impl Datamodel for NullDatamodel {
         // nothing to do
     }
 
-    fn assign(&mut self, _left_expr: &str, _right_expr: &str) {
+    fn assign(&mut self, _left_expr: &str, _right_expr: &str) -> bool {
         // nothing to do
+        true
     }
 
-    fn get_by_location(&mut self, _name: &str) -> Option<Data> {
-        None
+    fn get_by_location(&mut self, _name: &str) -> Result<Data, String> {
+        Err("unimplemented".to_string())
     }
 
     fn get_io_processors(&mut self) -> &mut HashMap<String, Box<dyn EventIOProcessor>> {
         &mut self.io_processors
+    }
+
+    fn send(&mut self, ioc_processor: &str, target: &str, event: Event) -> bool {
+        let ioc = self.io_processors.get_mut(ioc_processor);
+        if let Some(ic) = ioc {
+            ic.send(&self.global, target, event)
+        } else {
+            false
+        }
     }
 
     fn get_mut(&mut self, _name: &str) -> Option<&mut Data> {
@@ -372,8 +434,8 @@ impl Datamodel for NullDatamodel {
         info!("Log: {}", msg);
     }
 
-    fn execute(&mut self, _script: &str) -> Option<String> {
-        None
+    fn execute(&mut self, _script: &str) -> Result<String, String> {
+        Err("unimplemented".to_string())
     }
 
     fn execute_for_each(
@@ -381,23 +443,46 @@ impl Datamodel for NullDatamodel {
         _array_expression: &str,
         _item: &str,
         _index: &str,
-        _execute_body: &mut dyn FnMut(&mut dyn Datamodel),
-    ) {
+        _execute_body: &mut dyn FnMut(&mut dyn Datamodel) -> bool,
+    ) -> bool {
         // nothing to do
+        true
     }
 
     /// *W3C says*:
     /// The boolean expression language consists of the In predicate only.
     /// It has the form 'In(id)', where id is the id of a state in the enclosing state machine.
     /// The predicate must return 'true' if and only if that state is in the current state configuration.
-    fn execute_condition(&mut self, _script: &str) -> Result<bool, String> {
-        // TODO: Support for "In" predicate
-        Ok(false)
+    fn execute_condition(&mut self, script: &str) -> Result<bool, String> {
+        lazy_static! {
+            static ref IN_RE: Regex = Regex::new(r"In\((.*)\)").unwrap();
+        }
+
+        let caps = IN_RE.captures(script);
+        if caps.is_none() {
+            Ok(false)
+        } else {
+            let mut value = caps.unwrap().get(1).map_or("", |m| m.as_str()).trim();
+            if value.starts_with('\'') && value.ends_with('\'') {
+                value = &value[1..value.len() - 1];
+            }
+            match self.state_name_to_id.get(value) {
+                None => Ok(false),
+                Some(state_id) => {
+                    if self.global.lock().configuration.data.contains(state_id) {
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                }
+            }
+        }
     }
 
     #[allow(non_snake_case)]
-    fn executeContent(&mut self, _fsm: &Fsm, _content_id: ExecutableContentId) {
+    fn executeContent(&mut self, _fsm: &Fsm, _content_id: ExecutableContentId) -> bool {
         // Nothing
+        true
     }
 }
 
@@ -429,6 +514,10 @@ impl Data {
     }
     pub fn new_moved(val: String) -> Data {
         Data { value: Some(val) }
+    }
+
+    pub fn new_null() -> Data {
+        Data { value: None }
     }
 }
 

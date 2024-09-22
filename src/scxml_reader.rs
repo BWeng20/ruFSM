@@ -828,6 +828,8 @@ impl ReaderState {
             self.get_current_state()
                 .data
                 .set(id, Data::new_moved(content));
+        } else {
+            self.get_current_state().data.set(id, Data::new_null());
         }
     }
 
@@ -915,7 +917,29 @@ impl ReaderState {
             t.events = event
                 .unwrap()
                 .split_whitespace()
-                .map(|s| s.to_string())
+                .map(|s| {
+                    // Strip redundant "." and ".*" suffix
+                    let mut rt = s;
+                    let mut do_it = true;
+                    while do_it {
+                        do_it = false;
+                        match rt.strip_suffix(".*") {
+                            None => {}
+                            Some(r) => {
+                                do_it = true;
+                                rt = r
+                            }
+                        }
+                        match rt.strip_suffix(".") {
+                            None => {}
+                            Some(r) => {
+                                do_it = true;
+                                rt = r
+                            }
+                        }
+                    }
+                    rt.to_string()
+                })
                 .collect();
             t.wildcard = t.events.contains(&"*".to_string());
         }
@@ -964,18 +988,26 @@ impl ReaderState {
     }
 
     fn start_script(&mut self, attr: &AttributeMap, reader: &mut XReader, has_content: bool) {
-        self.verify_parent_tag(
-            TAG_SCRIPT,
-            &[
-                TAG_SCXML,
-                TAG_TRANSITION,
-                TAG_ON_EXIT,
-                TAG_ON_ENTRY,
-                TAG_IF,
-                TAG_FOR_EACH,
-                TAG_FINALIZE,
-            ],
-        );
+        let at_root = self.get_parent_tag().eq(TAG_SCXML);
+
+        if !at_root {
+            self.verify_parent_tag(
+                TAG_SCRIPT,
+                &[
+                    TAG_SCXML,
+                    TAG_TRANSITION,
+                    TAG_ON_EXIT,
+                    TAG_ON_ENTRY,
+                    TAG_IF,
+                    TAG_FOR_EACH,
+                    TAG_FINALIZE,
+                ],
+            );
+        };
+
+        if at_root {
+            self.start_executable_content_region(false, TAG_SCRIPT);
+        }
 
         let mut s = Expression::new();
 
@@ -988,7 +1020,6 @@ impl ReaderState {
             match self.read_from_uri(file_src) {
                 Ok(source) => {
                     #[cfg(feature = "Debug_Reader")]
-
                     debug!("src='{}':\n{}", file_src, source);
                     s.content = source;
                 }
@@ -1014,6 +1045,9 @@ impl ReaderState {
         }
 
         self.add_executable_content(Box::new(s));
+        if at_root {
+            self.fsm.script = self.end_executable_content_region(TAG_SCRIPT);
+        }
     }
 
     fn start_for_each(&mut self, attr: &AttributeMap) {
@@ -1103,8 +1137,8 @@ impl ReaderState {
     fn end_on_entry(&mut self) {
         let ec_id = self.end_executable_content_region(TAG_ON_ENTRY);
         let state = self.get_current_state();
-        // Assign the collected content to the on-entry.
-        state.onentry = ec_id;
+        // Add the collected content to on-entry.
+        state.onentry.push(ec_id);
     }
 
     fn start_on_exit(&mut self, _attr: &AttributeMap) {
@@ -1115,8 +1149,8 @@ impl ReaderState {
     fn end_on_exit(&mut self) {
         let ec_id = self.end_executable_content_region(TAG_ON_EXIT);
         let state = self.get_current_state();
-        // Assign the collected content to the on-exit.
-        state.onexit = ec_id;
+        // Add the collected content to the on-exit.
+        state.onexit.push(ec_id);
     }
 
     fn start_if(&mut self, attr: &AttributeMap) {
@@ -1351,6 +1385,9 @@ impl ReaderState {
         if let Some(name_list_value) = attr.get(ATTR_NAMELIST) {
             self.parse_location_expressions(name_list_value, &mut send_params.name_list);
         }
+        send_params
+            .parent_state_name
+            .clone_from(&self.get_current_state().name);
         self.add_executable_content(Box::new(send_params));
     }
 
@@ -1544,7 +1581,12 @@ impl ReaderState {
         }
 
         let assign_text = if has_content {
-            self.read_content(TAG_ASSIGN, reader)
+            format!(
+                "\"{}\"",
+                self.read_content(TAG_ASSIGN, reader)
+                    .replace("\"", "\\\"")
+                    .replace("\n", " ")
+            )
         } else {
             String::new()
         };
@@ -1621,7 +1663,6 @@ impl ReaderState {
         }
         self.fsm.pseudo_root = self.get_or_create_state_with_attributes(attr, false, 0);
         self.current.current_state = self.fsm.pseudo_root;
-        self.start_executable_content_region(false, TAG_SCXML);
     }
 
     fn end_scxml(&mut self) {
