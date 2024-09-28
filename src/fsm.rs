@@ -18,10 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{fmt, thread};
 #[cfg(test)]
-use std::{println as debug, println as info, println as error};
+use std::{println as debug, println as error};
 
 #[cfg(not(test))]
-use log::{debug, error, info};
+use log::error;
+
+#[cfg(not(test))]
+#[cfg(feature = "Debug")]
+use log::debug;
+
 use timer::Guard;
 
 use crate::datamodel::{
@@ -74,15 +79,6 @@ pub fn start_fsm_with_data_and_finish_mode(
     let externalQueue: BlockingQueue<Box<Event>> = BlockingQueue::new();
     let sender = externalQueue.sender.clone();
 
-    let mut vt: Vec<Box<dyn EventIOProcessor>> = Vec::new();
-    {
-        let executor_state_lock = executor.state.lock();
-        let guard = executor_state_lock.unwrap();
-        for p in &guard.processors {
-            vt.push(p.get_copy());
-        }
-    }
-
     let data_copy = data.to_vec();
     let session_id: SessionId = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut session = ScxmlSession::new_without_join_handle(session_id, sender.clone());
@@ -109,6 +105,17 @@ pub fn start_fsm_with_data_and_finish_mode(
     };
 
     let global_data = session.global_data.clone();
+    {
+        let mut gc = global_data.lock();
+        let executor_state_lock = executor.state.lock();
+        let guard = executor_state_lock.unwrap();
+        for p in &guard.processors {
+            let pg = p.lock().unwrap();
+            for t in pg.get_types() {
+                gc.io_processors.insert(t.to_string(), p.clone());
+            }
+        }
+    }
 
     let thread = thread::Builder::new()
         .name(format!(
@@ -116,10 +123,10 @@ pub fn start_fsm_with_data_and_finish_mode(
             THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
         ))
         .spawn(move || {
-            info!("SM starting...");
+            #[cfg(feature = "Debug")]
+            debug!("SM starting...");
             {
-                let mut datamodel =
-                    create_datamodel(sm.datamodel.as_str(), global_data, &vt, &options);
+                let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &options);
                 {
                     let mut global = get_global!(datamodel);
                     global.externalQueue = externalQueue;
@@ -145,7 +152,8 @@ pub fn start_fsm_with_data_and_finish_mode(
                 }
                 sm.interpret(datamodel.deref_mut());
             }
-            info!("SM finished");
+            #[cfg(feature = "Debug")]
+            debug!("SM finished");
         });
 
     let _ = session.session_thread.insert(thread.unwrap());
@@ -307,7 +315,7 @@ impl<T: Clone + PartialEq> List<T> {
 /// Note that the algorithm assumes a Lisp-like semantics in which the empty Set null is equivalent
 /// to boolean 'false' and all other entities are equivalent to 'true'.
 ///
-/// The notation [...] is used as a list constructor, so that '[t]' denotes a list whose only member
+/// The notation \[...] is used as a list constructor, so that '\[t]' denotes a list whose only member
 /// is the object t.
 #[derive(Debug, Clone, Default)]
 pub struct OrderedSet<T> {
@@ -520,8 +528,8 @@ impl<T> BlockingQueue<T> {
 }
 
 /// *W3C says*:
-/// table[foo] returns the value associated with foo.
-/// table[foo] = bar sets the value associated with foo to be bar.
+/// table\[foo] returns the value associated with foo.
+/// table\[foo] = bar sets the value associated with foo to be bar.
 /// #Actual implementation:
 /// Instead of the Operators, methods are used.
 #[derive(Debug, Default)]
@@ -656,17 +664,41 @@ impl ParamPair {
 
 /// *W3C says*:
 /// ##The Internal Structure of Events.
-/// Events have an internal structure which is reflected in the _event variable. This variable can be accessed to condition transitions (via boolean expressions in the 'cond' attribute) or to update the data model (via <assign>), etc.
+/// Events have an internal structure which is reflected in the _event variable. This variable can be
+/// accessed to condition transitions (via boolean expressions in the 'cond' attribute) or to update
+/// the data model (via \<assign\>), etc.
 ///
-/// The SCXML Processor must ensure that the following fields are present in all events, whether internal or external.
+/// The SCXML Processor must ensure that the following fields are present in all events, whether
+/// internal or external.
 ///
-/// - name. This is a character string giving the name of the event. The SCXML Processor must set the name field to the name of this event. It is what is matched against the 'event' attribute of \<transition\>. Note that transitions can do additional tests by using the value of this field inside boolean expressions in the 'cond' attribute.
-/// - type. This field describes the event type. The SCXML Processor must set it to: "platform" (for events raised by the platform itself, such as error events), "internal" (for events raised by \<raise\> and \<send\> with target '_internal') or "external" (for all other events).
-/// - sendid. If the sending entity has specified a value for this, the Processor must set this field to that value (see C Event I/O Processors for details). Otherwise, in the case of error events triggered by a failed attempt to send an event, the Processor must set this field to the send id of the triggering <send> element. Otherwise it must leave it blank.
-/// - origin. This is a URI, equivalent to the 'target' attribute on the \<send\> element. For external events, the SCXML Processor should set this field to a value which, when used as the value of 'target', will allow the receiver of the event to <send> a response back to the originating entity via the Event I/O Processor specified in 'origintype'. For internal and platform events, the Processor must leave this field blank.
-/// - origintype. This is equivalent to the 'type' field on the <send> element. For external events, the SCXML Processor should set this field to a value which, when used as the value of 'type', will allow the receiver of the event to <send> a response back to the originating entity at the URI specified by 'origin'. For internal and platform events, the Processor must leave this field blank.
-/// - invokeid. If this event is generated from an invoked child process, the SCXML Processor must set this field to the invoke id of the invocation that triggered the child process. Otherwise it must leave it blank.
-/// - data. This field contains whatever data the sending entity chose to include in this event. The receiving SCXML Processor should reformat this data to match its data model, but must not otherwise modify it. If the conversion is not possible, the Processor must leave the field blank and must place an error 'error.execution' in the internal event queue.
+/// - name. This is a character string giving the name of the event. The SCXML Processor must set
+///   the name field to the name of this event. It is what is matched against the 'event' attribute
+///   of \<transition\>. Note that transitions can do additional tests by using the value of this
+///   field inside boolean expressions in the 'cond' attribute.
+/// - type. This field describes the event type. The SCXML Processor must set it to: "platform"
+///   (for events raised by the platform itself, such as error events), "internal" (for events
+///   raised by \<raise\> and \<send\> with target '_internal') or "external" (for all other events).
+/// - sendid. If the sending entity has specified a value for this, the Processor must set this
+///   field to that value (see C Event I/O Processors for details). Otherwise, in the case of error
+///   events triggered by a failed attempt to send an event, the Processor must set this field to
+///   the send id of the triggering \<send\> element. Otherwise it must leave it blank.
+/// - origin. This is a URI, equivalent to the 'target' attribute on the \<send\> element. For
+///   external events, the SCXML Processor should set this field to a value which, when used as the
+///   value of 'target', will allow the receiver of the event to \<send\> a response back to the
+///   originating entity via the Event I/O Processor specified in 'origintype'. For internal and
+///   platform events, the Processor must leave this field blank.
+/// - origintype. This is equivalent to the 'type' field on the \<send\> element. For external events,
+///   the SCXML Processor should set this field to a value which, when used as the value of 'type',
+///   will allow the receiver of the event to \<send\> a response back to the originating entity at
+///   the URI specified by 'origin'. For internal and platform events, the Processor must leave this
+///   field blank.
+/// - invokeid. If this event is generated from an invoked child process, the SCXML Processor must
+///   set this field to the invoke id of the invocation that triggered the child process. Otherwise
+///   it must leave it blank.
+/// - data. This field contains whatever data the sending entity chose to include in this event.
+///   The receiving SCXML Processor should reformat this data to match its data model, but must not
+///   otherwise modify it. If the conversion is not possible, the Processor must leave the field
+///   blank and must place an error 'error.execution' in the internal event queue.
 ///
 #[derive(Debug, Clone, Default)]
 pub struct Event {
@@ -981,6 +1013,7 @@ pub struct GlobalData {
 
     /// Stores any delayed send (with a "sendid"), Key: sendid
     pub delayed_send: HashMap<String, Guard>,
+    pub io_processors: HashMap<String, Arc<Mutex<Box<dyn EventIOProcessor>>>>,
 }
 
 impl GlobalData {
@@ -1000,6 +1033,7 @@ impl GlobalData {
             final_configuration: None,
             environment: DataStore::new(),
             delayed_send: HashMap::new(),
+            io_processors: HashMap::new(),
         }
     }
 
@@ -1113,8 +1147,6 @@ pub struct Fsm {
     pub timer: timer::Timer,
 
     pub generate_id_count: u32,
-
-    pub print_transitions: bool,
 }
 
 impl Default for Fsm {
@@ -1187,7 +1219,6 @@ impl Fsm {
             executableContent: HashMap::new(),
             timer: timer::Timer::new(),
             generate_id_count: 0,
-            print_transitions: true,
         }
     }
 
@@ -1317,7 +1348,7 @@ impl Fsm {
 
             // Initialize session variables "_name" and "_sessionid"
 
-            let session_id = datamodel.global().lock().session_id;
+            let session_id = datamodel.global_s().lock().session_id;
             datamodel
                 .initialize_read_only(SESSION_ID_VARIABLE_NAME, session_id.to_string().as_str());
             datamodel.initialize_read_only(SESSION_NAME_VARIABLE_NAME, self.name.as_str());
@@ -1331,7 +1362,11 @@ impl Fsm {
 
             datamodel.implement_mandatory_functionality(self);
 
-            self.initialize_data_models_recursive(datamodel, self.pseudo_root, self.binding == BindingType::Early);
+            self.initialize_data_models_recursive(
+                datamodel,
+                self.pseudo_root,
+                self.binding == BindingType::Early,
+            );
         }
         self.executeGlobalScriptElement(datamodel);
 
@@ -1554,6 +1589,7 @@ impl Fsm {
                                 externalEvent = externalEventTmp;
                                 break;
                             } else {
+                                #[cfg(feature = "Debug")]
                                 debug!(
                                     "Ignore event {} from invoke {}",
                                     externalEventTmp.name, invoke_id
@@ -2021,18 +2057,19 @@ impl Fsm {
     ) {
         #[cfg(feature = "Trace_Method")]
         self.tracer.enter_method("microstep");
-        if self.print_transitions && enabledTransitions.size() > 0 {
+        #[cfg(feature = "Debug")]
+        if enabledTransitions.size() > 0 {
             if enabledTransitions.size() > 1 {
-                info!("Enabled Transitions:");
+                debug!("Enabled Transitions:");
                 for t in enabledTransitions.iterator() {
                     if let Some(transition) = self.transitions.get(t) {
-                        info!("\t{}", transition);
+                        debug!("\t{}", transition);
                     }
                 }
             } else {
                 let t = enabledTransitions.head();
                 if let Some(transition) = self.transitions.get(t) {
-                    info!("Enabled Transition {}", transition);
+                    debug!("Enabled Transition {}", transition);
                 }
             }
         }
@@ -2245,7 +2282,7 @@ impl Fsm {
                 }
             }
             if to_init != 0 {
-                datamodel.initializeDataModel(self, to_init, true );
+                datamodel.initializeDataModel(self, to_init, true);
             }
             let mut exe = Vec::new();
             {
@@ -3056,6 +3093,7 @@ impl Fsm {
         }
         datamodel.evaluate_params(&inv.params, &mut name_values);
 
+        #[cfg(feature = "Debug")]
         debug!(
             "Invoke: type '{}' invokeId '{}' src '{}' namelist '{:?}'",
             type_name, invokeId, src, name_values
@@ -3259,15 +3297,15 @@ impl DoneData {
 /// |initial|false|MUST NOT be specified in conjunction with the \<initial\> element. MUST NOT occur in atomic states.|IDREFS|none|A legal state specification. See 3.11 Legal State Configurations and Specifications for details.|The id of the default initial state (or states) for this state.|
 ///
 /// 3.3.2 Children
-/// - \<onentry\> Optional element holding executable content to be run upon entering this <state>.
+/// - \<onentry\> Optional element holding executable content to be run upon entering this \<state\>.
 ///    Occurs 0 or more times. See 3.8 \<onentry\>
-/// - \<onexit\> Optional element holding executable content to be run when exiting this <state>.
+/// - \<onexit\> Optional element holding executable content to be run when exiting this \<state\>.
 ///    Occurs 0 or more times. See 3.9 \<onexit\>
 /// - \<transition\> Defines an outgoing transition from this state. Occurs 0 or more times.
-///    See 3.5 <transition>
+///    See 3.5 \<transition\>
 /// - \<initial\> In states that have substates, an optional child which identifies the default
 ///    initial state. Any transition which takes the parent state as its target will result in the
-///    state machine also taking the transition contained inside the <initial> element.\
+///    state machine also taking the transition contained inside the \<initial\> element.\
 ///    See 3.6 \<initial\>
 /// - \<state\> Defines a sequential substate of the parent state. Occurs 0 or more times.
 /// - \<parallel\> Defines a parallel substate. Occurs 0 or more times. See 3.4 \<parallel\>
@@ -3528,7 +3566,6 @@ impl Transition {
 pub fn create_datamodel(
     name: &str,
     global_data: GlobalDataAccess,
-    processors: &Vec<Box<dyn EventIOProcessor>>,
     options: &HashMap<String, String>,
 ) -> Box<dyn Datamodel> {
     match name.to_lowercase().as_str() {
@@ -3536,26 +3573,12 @@ pub fn create_datamodel(
         #[cfg(feature = "ECMAScript")]
         ECMA_SCRIPT_LC => {
             let mut ecma = Box::new(ECMAScriptDatamodel::new(global_data));
-            for p in processors {
-                for t in p.as_ref().get_types() {
-                    ecma.io_processors.insert(t.to_string(), p.get_copy());
-                }
-            }
             for (key, value) in options {
                 ecma.set_option(key.as_str(), value.as_str());
             }
             ecma
         }
-        NULL_DATAMODEL_LC => {
-            let mut null_dm = Box::new(NullDatamodel::new(global_data));
-            for p in processors {
-                for t in p.as_ref().get_types() {
-                    null_dm.io_processors.insert(t.to_string(), p.get_copy());
-                }
-            }
-
-            null_dm
-        }
+        NULL_DATAMODEL_LC => Box::new(NullDatamodel::new(global_data)),
         _ => panic!("Unsupported Data Model '{}'", name),
     }
 }

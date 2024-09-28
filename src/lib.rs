@@ -47,7 +47,9 @@ mod event_io_processor;
 #[cfg(feature = "Trace")]
 pub mod tracer;
 
+mod actions;
 pub mod test;
+
 #[cfg(feature = "Trace")]
 pub fn handle_trace(sender: &mut Sender<Box<Event>>, opt: &str, enable: bool) {
     match TraceMode::from_str(opt) {

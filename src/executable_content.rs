@@ -9,6 +9,10 @@ use std::{println as info, println as warn};
 
 use lazy_static::lazy_static;
 use log::error;
+
+#[cfg(feature = "Debug")]
+use log::debug;
+
 #[cfg(not(test))]
 use log::{info, warn};
 use regex::Regex;
@@ -637,18 +641,22 @@ impl ExecutableContent for SendParameters {
         };
 
         let result = if delay_ms > 0 {
-            let iop_opt = datamodel.get_io_processors().get(type_val_str);
+            let iop_opt = datamodel.get_io_processor(type_val_str);
             if let Some(iop) = iop_opt {
-                info!("schedule '{}' for {}", event, delay_ms);
-                let mut iop_copy = iop.get_copy();
-                let global_clone = datamodel.global().clone();
+                let iopc = iop.clone();
+                #[cfg(feature = "Debug")]
+                debug!("schedule '{}' for {}", event, delay_ms);
+                let global_clone = datamodel.global_s().clone();
                 let send_id_clone = send_id.clone();
                 let tg = fsm.schedule(delay_ms, move || {
-                    info!("send '{}' to '{}'", event, target);
+                    #[cfg(feature = "Debug")]
+                    debug!("send '{}' to '{}'", event, target);
                     if let Some(sid) = &send_id_clone {
                         global_clone.lock().delayed_send.remove(sid);
                     }
-                    iop_copy.send(&global_clone, target.as_str(), event.clone());
+                    iopc.lock()
+                        .unwrap()
+                        .send(&global_clone, target.as_str(), event.clone());
                 });
                 if let Some(g) = tg {
                     if let Some(sid) = &send_id {
@@ -667,7 +675,8 @@ impl ExecutableContent for SendParameters {
                 false
             }
         } else {
-            info!("send '{}' to '{}'", event, target);
+            #[cfg(feature = "Debug")]
+            debug!("send '{}' to '{}'", event, target);
             datamodel.send(type_val_str, target.as_str(), event.clone())
         };
 
