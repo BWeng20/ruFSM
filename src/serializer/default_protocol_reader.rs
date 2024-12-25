@@ -4,10 +4,12 @@
 use crate::serializer::default_protocol_definitions::*;
 use crate::serializer::protocol_reader::ProtocolReader;
 use byteorder::ReadBytesExt;
+use std::collections::HashMap;
 
 #[cfg(feature = "Debug_Serializer")]
 use log::debug;
 
+use crate::datamodel::Data;
 use log::error;
 use std::io::Read;
 
@@ -51,10 +53,7 @@ impl<R: Read> DefaultProtocolReader<R> {
                 | FSM_PROTOCOL_TYPE_INT_60BIT
                 | FSM_PROTOCOL_TYPE_INT_68BIT => true,
                 _ => {
-                    self.error(
-                        format!("Expected numeric type, got {}", self.type_and_value.type_id)
-                            .as_str(),
-                    );
+                    self.error(format!("Expected numeric type, got {}", self.type_and_value.type_id).as_str());
                     false
                 }
             }
@@ -66,14 +65,9 @@ impl<R: Read> DefaultProtocolReader<R> {
     fn verify_string_type(&mut self) -> bool {
         if self.ok {
             match self.type_and_value.type_id {
-                FSM_PROTOCOL_TYPE_STRING_LENGTH_4BIT | FSM_PROTOCOL_TYPE_STRING_LENGTH_12BIT => {
-                    true
-                }
+                FSM_PROTOCOL_TYPE_STRING_LENGTH_4BIT | FSM_PROTOCOL_TYPE_STRING_LENGTH_12BIT => true,
                 _ => {
-                    self.error(
-                        format!("Expected string type, got #{}", self.type_and_value.type_id)
-                            .as_str(),
-                    );
+                    self.error(format!("Expected string type, got #{}", self.type_and_value.type_id).as_str());
                     false
                 }
             }
@@ -168,9 +162,7 @@ impl<R: Read> DefaultProtocolReader<R> {
                                     self.type_and_value.string.insert_str(0, val);
                                 }
                                 Err(err_utf) => {
-                                    self.error(
-                                        format!("Error in utf8 sequence: {}", err_utf).as_str(),
-                                    );
+                                    self.error(format!("Error in utf8 sequence: {}", err_utf).as_str());
                                 }
                             },
                             Err(err) => {
@@ -193,10 +185,7 @@ impl<R: Read> DefaultProtocolReader<R> {
                                             self.type_and_value.string.insert_str(0, val);
                                         }
                                         Err(err_utf) => {
-                                            self.error(
-                                                format!("Error in utf8 sequence: {}", err_utf)
-                                                    .as_str(),
-                                            );
+                                            self.error(format!("Error in utf8 sequence: {}", err_utf).as_str());
                                         }
                                     },
                                     Err(err) => {
@@ -260,14 +249,65 @@ impl<R: Read> ProtocolReader<R> for DefaultProtocolReader<R> {
                     Some(self.type_and_value.string.clone())
                 }
                 _ => {
-                    self.error(
-                        format!("Expected string, got {}", self.type_and_value.type_id).as_str(),
-                    );
+                    self.error(format!("Expected string, got {}", self.type_and_value.type_id).as_str());
                     None
                 }
             };
         }
         None
+    }
+
+    fn read_data_value(&mut self) -> Data {
+        let what = self.read_u8();
+        match what {
+            0 => Data::Null(),
+            1 => {
+                let rv = self.read_string();
+                match rv.parse::<i64>() {
+                    Ok(val) => Data::Integer(val),
+                    Err(err) => {
+                        self.error(format!("Protocol error in Integer data value: {} -> {}", rv, err).as_str());
+                        self.ok = false;
+                        Data::Null()
+                    }
+                }
+            }
+            2 => {
+                let rv = self.read_string();
+                match rv.parse::<f64>() {
+                    Ok(val) => Data::Double(val),
+                    Err(err) => {
+                        self.error(format!("Protocol error in Double data value: {} -> {}", rv, err).as_str());
+                        self.ok = false;
+                        Data::Null()
+                    }
+                }
+            }
+            3 => Data::String(self.read_string()),
+            4 => Data::Boolean(self.read_boolean()),
+            5 => {
+                let len = self.read_usize();
+                let mut val = Vec::with_capacity(len);
+                for _i in 0..len {
+                    val.push(self.read_data_value());
+                }
+                Data::Array(val)
+            }
+            6 => {
+                let len = self.read_usize();
+                let mut val = HashMap::with_capacity(len);
+                for _i in 0..len {
+                    let k = self.read_string();
+                    val.insert(k, self.read_data_value());
+                }
+                Data::Map(val)
+            }
+            _ => {
+                self.error(format!("Protocol error in data value: unknown variant {}", what).as_str());
+                self.ok = false;
+                Data::Null()
+            }
+        }
     }
 
     fn read_string(&mut self) -> String {

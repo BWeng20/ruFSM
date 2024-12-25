@@ -8,6 +8,7 @@ use rfsm::ecma_script_datamodel::ECMA_STRICT_ARGUMENT;
 use std::io::{stdout, Write};
 use std::{io, process, thread, time};
 
+use rfsm::actions::ActionWrapper;
 use rfsm::fsm::{Event, EventType};
 use rfsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "Trace")]
@@ -44,10 +45,12 @@ async fn main() {
     executor.set_include_paths_from_arguments(&named_opt);
     executor.set_global_options_from_arguments(&named_opt);
 
+    #[allow(unused_mut)]
     let mut session;
 
     match executor.execute(
         final_args[0].as_str(),
+        ActionWrapper::new(),
         #[cfg(feature = "Trace")]
         trace,
     ) {
@@ -64,6 +67,7 @@ async fn main() {
         let _ = executor
             .execute(
                 fi.as_str(),
+                ActionWrapper::new(),
                 #[cfg(feature = "Trace")]
                 trace,
             )
@@ -115,7 +119,7 @@ async fn main() {
                         sendid: None,
                         origin: None,
                         origin_type: None,
-                        invoke_id: Some(1.to_string()),
+                        invoke_id: None,
                         param_values: None,
                         content: None,
                     });

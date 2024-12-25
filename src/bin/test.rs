@@ -78,11 +78,11 @@ async fn main() {
                     ));
                 }
             }
-            "scxml" | "xml" => match load_fsm(arg.as_str(), &include_paths) {
+            "rfsm" | "scxml" | "xml" => match load_fsm(arg.as_str(), &include_paths) {
                 Ok(fsm_loaded) => {
                     fsm = Some(fsm_loaded);
                 }
-                Err(_) => abort_test(format!("Failed to load fsm '{}'", arg).to_string()),
+                Err(err) => abort_test(format!("Failed to load fsm '{}'. {}", arg, err).to_string()),
             },
             &_ => abort_test(format!("File '{}' has unsupported extension.", arg).to_string()),
         }
@@ -105,9 +105,7 @@ async fn main() {
                             debug!("Loaded {}", test_spec_file);
                             Some(fsm)
                         }
-                        Err(_err) => abort_test(
-                            format!("Failed to load fsm '{}'", test_spec_file).to_string(),
-                        ),
+                        Err(_err) => abort_test(format!("Failed to load fsm '{}'", test_spec_file).to_string()),
                     }
                 } else {
                     fsm

@@ -10,9 +10,10 @@ use log::error;
 use std::fmt::Debug;
 
 #[cfg(test)]
+#[cfg(feature = "Debug")]
 use std::println as debug;
 
-use crate::datamodel::{GlobalDataAccess, GlobalDataLock, SCXML_EVENT_PROCESSOR};
+use crate::datamodel::{GlobalDataArc, GlobalDataLock, SCXML_EVENT_PROCESSOR};
 use crate::event_io_processor::{EventIOProcessor, EventIOProcessorHandle};
 use crate::fsm::{Event, EventType, SessionId};
 
@@ -56,12 +57,7 @@ impl ScxmlEventIOProcessor {
         }
     }
 
-    fn send_to_session(
-        &mut self,
-        global_data_lock: &mut GlobalDataLock,
-        session_id: SessionId,
-        event: Event,
-    ) -> bool {
+    fn send_to_session(&mut self, global_data_lock: &mut GlobalDataLock, session_id: SessionId, event: Event) -> bool {
         match &global_data_lock.executor {
             None => {
                 panic!("Executor not available");
@@ -123,7 +119,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
     /// <li>#_invokeid. If the target is the special term '#_invokeid', where invokeid is the invokeid of an SCXML session that the sending session has created by <invoke>, the Processor must add the event to the external queue of that session. See 6.4 <invoke> for details.</li>
     /// <li>If neither the 'target' nor the 'targetexpr' attribute is specified, the SCXML Processor must add the event to the external event queue of the sending session.</li>
     /// </ul>
-    fn send(&mut self, global: &GlobalDataAccess, target: &str, mut event: Event) -> bool {
+    fn send(&mut self, global: &GlobalDataArc, target: &str, mut event: Event) -> bool {
         let mut global_lock = global.lock();
         event.origin_type = Some(SCXML_EVENT_PROCESSOR.to_string());
         if event.origin.is_none() {
@@ -156,9 +152,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                             false
                         }
                         Some(session_id_s) => match session_id_s.parse::<SessionId>() {
-                            Ok(session_id) => {
-                                self.send_to_session(&mut global_lock, session_id, event)
-                            }
+                            Ok(session_id) => self.send_to_session(&mut global_lock, session_id, event),
                             Err(_err) => {
                                 error!("Send target '{}' has wrong format.", target);
                                 global_lock.enqueue_internal(Event::error_communication(&event));
@@ -180,8 +174,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                                         "InvokeId of target {} '{}' is not available.",
                                         invokeid, target
                                     );
-                                    global_lock
-                                        .enqueue_internal(Event::error_communication(&event));
+                                    global_lock.enqueue_internal(Event::error_communication(&event));
                                     return false;
                                 }
                                 Some(session) => session.session_id,
@@ -193,8 +186,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                     // W3C says:
                     // If the value ... is not supported or invalid, the Processor MUST place the
                     // error error.execution on the internal event queue.
-                    global_lock
-                        .enqueue_internal(Event::error_execution(&event.sendid, &event.invoke_id));
+                    global_lock.enqueue_internal(Event::error_execution(&event.sendid, &event.invoke_id));
                     false
                 }
             }

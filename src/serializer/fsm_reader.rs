@@ -5,25 +5,27 @@
 use log::debug;
 
 use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
+use log::info;
 
-use crate::datamodel::{Data, DataStore};
+use crate::datamodel::DataStore;
 use crate::executable_content;
-use crate::executable_content::{ExecutableContent, Log};
+use crate::executable_content::{
+    Assign, Cancel, ExecutableContent, Expression, ForEach, If, Log, Raise, Script, SendParameters,
+};
 use crate::fsm::{
-    BindingType, CommonContent, DocumentId, DoneData, ExecutableContentId, Fsm, HistoryType,
-    Invoke, Parameter, State, StateId, Transition, TransitionId, TransitionType,
+    BindingType, CommonContent, DocumentId, DoneData, ExecutableContentId, Fsm, HistoryType, Invoke, Parameter, State,
+    StateId, Transition, TransitionId, TransitionType,
 };
 use crate::serializer::default_protocol_definitions::{
     FSM_PROTOCOL_FLAG_DATA, FSM_PROTOCOL_FLAG_DONE_DATA, FSM_PROTOCOL_FLAG_HISTORY,
     FSM_PROTOCOL_FLAG_HISTORY_TYPE_MASK, FSM_PROTOCOL_FLAG_INVOKE, FSM_PROTOCOL_FLAG_IS_FINAL,
-    FSM_PROTOCOL_FLAG_IS_PARALLEL, FSM_PROTOCOL_FLAG_ON_ENTRY, FSM_PROTOCOL_FLAG_ON_EXIT,
-    FSM_PROTOCOL_FLAG_STATES,
+    FSM_PROTOCOL_FLAG_IS_PARALLEL, FSM_PROTOCOL_FLAG_ON_ENTRY, FSM_PROTOCOL_FLAG_ON_EXIT, FSM_PROTOCOL_FLAG_STATES,
 };
-use crate::serializer::fsm_writer::FSM_PROTOCOL_WRITER_VERSION;
 use crate::serializer::protocol_reader::ProtocolReader;
 
 /// The reader version, must natch the corresponding writer version
-pub const FSM_READER_VERSION: &str = "fsmW1.0";
+pub const FSM_READER_VERSION: &str = "fsmW1.1";
 
 pub struct FsmReader<'a, R>
 where
@@ -41,9 +43,10 @@ where
     }
 
     pub fn read(&mut self) -> Result<Box<Fsm>, String> {
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let mut fsm = Fsm::new();
         let version = self.reader.read_string();
-        if version.as_str() == FSM_PROTOCOL_WRITER_VERSION {
+        if version.as_str() == FSM_READER_VERSION {
             fsm.name = self.reader.read_string();
             fsm.datamodel = self.reader.read_string();
             fsm.binding = BindingType::from_ordinal(self.reader.read_u8());
@@ -74,13 +77,16 @@ where
                 fsm.executableContent.insert(content_id, content);
             }
 
+            let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            info!("'{}' (RFSM) loaded in {}ms", fsm.name, end.as_millis()-start.as_millis() );
+
             Ok(Box::new(fsm))
         } else if self.reader.has_error() {
             Err("Can't read".to_string())
         } else {
             Err(format!(
                 "Version mismatch: '{}' is not '{}' as expected",
-                version, FSM_PROTOCOL_WRITER_VERSION
+                version, FSM_READER_VERSION
             ))
         }
     }
@@ -110,10 +116,7 @@ where
         let len = self.reader.read_usize();
         for _i in 0..len {
             let key = self.reader.read_string();
-            let data = Data {
-                value: self.reader.read_option_string(),
-            };
-            value.values.insert(key, data);
+            value.values.insert(key, self.reader.read_data_value());
         }
     }
 
@@ -165,6 +168,9 @@ where
 
     pub fn read_invoke(&mut self, invoke: &mut Invoke) {
         invoke.invoke_id = self.reader.read_string();
+        if invoke.invoke_id.is_empty() {
+            invoke.parent_state_name = self.reader.read_string();
+        }
         invoke.doc_id = self.read_doc_id();
         invoke.src_expr = self.reader.read_string();
         invoke.src = self.reader.read_string();
@@ -237,8 +243,7 @@ where
 
         let flags = self.reader.read_u16();
 
-        state.history_type =
-            HistoryType::from_ordinal((flags & FSM_PROTOCOL_FLAG_HISTORY_TYPE_MASK) as u8);
+        state.history_type = HistoryType::from_ordinal((flags & FSM_PROTOCOL_FLAG_HISTORY_TYPE_MASK) as u8);
         state.is_parallel = (flags & FSM_PROTOCOL_FLAG_IS_PARALLEL) != 0;
         state.is_final = (flags & FSM_PROTOCOL_FLAG_IS_FINAL) != 0;
 
@@ -322,35 +327,94 @@ where
     }
 
     pub fn read_executable_content_if(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let condition = self.reader.read_string();
+        let mut ec = If::new(condition.as_str());
+
+        ec.content = self.read_executable_content_id();
+        ec.else_content = self.read_executable_content_id();
+        Box::new(ec)
     }
 
     pub fn read_executable_content_expression(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = Expression::new();
+        ec.content = self.reader.read_string();
+        Box::new(ec)
     }
 
     pub fn read_executable_content_script(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = Script::new();
+
+        let len = self.reader.read_usize();
+        for _ in 0..len {
+            ec.content.push(self.read_executable_content_id());
+        }
+        Box::new(ec)
     }
+
     pub fn read_executable_content_log(&mut self) -> Box<dyn ExecutableContent> {
         let label = self.reader.read_string();
         let expression = self.reader.read_string();
         Box::new(Log::new(&Some(&label), &expression))
     }
+
     pub fn read_executable_content_for_each(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = ForEach::new();
+
+        ec.content = self.read_executable_content_id();
+        ec.index = self.reader.read_string();
+        ec.array = self.reader.read_string();
+        ec.item = self.reader.read_string();
+
+        Box::new(ec)
     }
+
     pub fn read_executable_content_send(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = SendParameters::new();
+
+        ec.name = self.reader.read_string();
+        ec.target = self.reader.read_string();
+        ec.target_expr = self.reader.read_string();
+
+        let content_flag = self.reader.read_boolean();
+        if content_flag {
+            let mut c = CommonContent::new();
+            self.read_common_content(&mut c);
+            let _ = ec.content.insert(c);
+        }
+        ec.name_list = self.read_string_list();
+        ec.name_location = self.reader.read_string();
+        self.read_parameters(&mut ec.params);
+
+        ec.event = self.reader.read_string();
+        ec.event_expr = self.reader.read_string();
+
+        ec.type_value = self.reader.read_string();
+        ec.type_expr = self.reader.read_string();
+
+        ec.delay_ms = self.reader.read_uint();
+        ec.delay_expr = self.reader.read_string();
+
+        Box::new(ec)
     }
+
     pub fn read_executable_content_raise(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = Raise::new();
+        ec.event = self.reader.read_string();
+        Box::new(ec)
     }
+
     pub fn read_executable_content_cancel(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = Cancel::new();
+        ec.send_id = self.reader.read_string();
+        ec.send_id_expr = self.reader.read_string();
+        Box::new(ec)
     }
+
     pub fn read_executable_content_assign(&mut self) -> Box<dyn ExecutableContent> {
-        todo!()
+        let mut ec = Assign::new();
+        ec.expr = self.reader.read_string();
+        ec.location = self.reader.read_string();
+        Box::new(ec)
     }
 }
 
@@ -389,8 +453,7 @@ mod tests {
 
     fn setup() -> TestEnvironment {
         let fsm = scxml_reader::parse_from_xml(FSM_SRC.to_string()).unwrap();
-        let mut writer: FsmWriter<Vec<u8>> =
-            FsmWriter::new(Box::new(DefaultProtocolWriter::new(Vec::new())));
+        let mut writer: FsmWriter<Vec<u8>> = FsmWriter::new(Box::new(DefaultProtocolWriter::new(Vec::new())));
         writer.write(&fsm);
         writer.close();
 

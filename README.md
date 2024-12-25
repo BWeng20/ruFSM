@@ -29,18 +29,19 @@ See [SW Design](SW_Design.md)
 
 ## Crate Features
 
-| Name                      | Description                                                | Related crates                                            |
-|---------------------------|------------------------------------------------------------|-----------------------------------------------------------|
-| ECMAScript                | Adds an EMCAScript datamodel implementation.               | boa_engine                                                |
-| EnvLog                    | The crate "env_log" is used as "log" implementation.       | env_log                                                   |
-| BasicHttpEventIOProcessor | Adds an implementation of BasicHttpEventIOProcessor        | hyper, http-body-util, hyper-util, tokio, form_urlencoded |
-| json-config               | The test tool can read configurations in JSON.             | serde_json                                                |
-| yaml-config               | The test tool can read configurations in YAML.             | yaml-rust                                                 |
-| Trace_Method              | Enables tracing of methods calls in the FSM.               |                                                           |
-| Trace_State               | Enables tracing of state changes in the FSM.               |                                                           |
-| Trace_Event               | Enables tracing of events in the FSM.                      |                                                           |
-| Xml                       | Enables reading SCXML (xml) files. Currently no other way. | quick-xml, reqwest                                        |
-| Debug_Reader              | Enables debug output in the SCXML reader (a lot).          |                                                           |
+| Name                      | Description                                          | Related crates                                            |
+|---------------------------|------------------------------------------------------|-----------------------------------------------------------|
+| ECMAScript                | Adds an EMCAScript datamodel implementation.         | boa_engine                                                |
+| EnvLog                    | The crate "env_log" is used as "log" implementation. | env_log                                                   |
+| BasicHttpEventIOProcessor | Adds an implementation of BasicHttpEventIOProcessor  | hyper, http-body-util, hyper-util, tokio, form_urlencoded |
+| json-config               | The test tool can read configurations in JSON.       | serde_json                                                |
+| yaml-config               | The test tool can read configurations in YAML.       | yaml-rust                                                 |
+| Trace_Method              | Enables tracing of methods calls in the FSM.         |                                                           |
+| Trace_State               | Enables tracing of state changes in the FSM.         |                                                           |
+| Trace_Event               | Enables tracing of events in the FSM.                |                                                           |
+| xml                       | Enables reading SCXML (xml) files.                   | quick-xml, reqwest                                        |
+| Debug_Reader              | Enables debug output in the SCXML reader (a lot).    |                                                           |
+| Debug                     | Enables additional debug (to fnd errors).            |                                                           |
 
 The trace options <i>Trace_xxx</i> still needed to be activated during runtime by settings the trace-mode.
 If none of the <i>Trace_xxx</i> features are used, "Tracer" module is completely removed.
@@ -56,10 +57,39 @@ Currently, it simply prints the traced actions.
 
 FSMs normally are used embedded inside other software to control some state-full workflow.<br/> 
 The operations of this workflow are triggered from the transitions or the states-handlers.  
-To add such operations different approaches exits. In hard-codes FSMs methods-calls are directly
+To add such operations different approaches exits. In hard-coded FSMs, methods-calls are directly
 linked to the transition or states during compile-time.<br/>
 
-This implementation loads FSMs during runtime, so the binding needs to be dynamically.<br/> 
-The API for this binding currently doesn't exist (a todo).
+This implementation loads FSMs during runtime, so the binding needs to be dynamic.<br/> 
 
-The only practical use (currently) is to test SCXML documents (see [Manual Testing](SW_Design.md#manual-tests)) 
+To add custom logic, you can use the module "Action". See the next chapters for details.<br/>
+
+For some huge project, it may also be feasible to implement a specialized Datamodel and implement logic directly there.<br/>
+
+
+### Datamodel
+
+The Datamodel in SCXML is responsible to execute code and expressions. The actual business logic of a FSM is implemented this way. 
+For details about the Datamodel-concept in SCXML see the W3C documentation.<br/>
+
+This lib provides an implementation of the EMCAScript-Datamodel, but you can implement other models as well.<br/>
+If your FSM only needs simple logic and communicates only with the build-in "send", there is not need to extend the Datamodel.
+
+But if you need special stuff, you can implement a new datamodel. You can have multiple datamodels in you runtime and select one in the SCXML document of the FSM instance.<br/>
+To add new data-models, use function `rfsm::fsm::register_datamodel`.
+
+This way you have full control about our datamodel-language and business-logic.
+
+If you are basically fine which the language and features of one of the available Datamodels, but you need special function to call, you can do this by adding "Custom Actions" as described below. 
+The actions can then be called from the existing Datamodel-language.
+
+
+### Custom Actions
+
+You can use the trait "Action" to add custom functions to the FSM. See the Examples for a How-To.
+Each FSM instance can have some different set of Actions. Action are inherited by child-session.
+
+If using ECMAScript, these actions can be called like normal methods. Arguments and return values will be converted 
+from and to JavaScript values. See enum "Data" for supported data-types.
+
+Actions have full access to the data and states of the FSM.

@@ -6,9 +6,11 @@
 
 extern crate core;
 
+#[cfg(feature = "EnvLog")]
 use chrono::Local;
 use std::collections::HashMap;
 use std::env;
+#[cfg(feature = "EnvLog")]
 use std::io::Write;
 #[cfg(feature = "Trace")]
 use std::str::FromStr;
@@ -41,13 +43,13 @@ pub mod scxml_event_io_processor;
 #[cfg(feature = "serializer")]
 pub mod serializer;
 
-mod datamodel;
-mod event_io_processor;
+pub mod datamodel;
+pub mod event_io_processor;
 
 #[cfg(feature = "Trace")]
 pub mod tracer;
 
-mod actions;
+pub mod actions;
 pub mod test;
 
 #[cfg(feature = "Trace")]

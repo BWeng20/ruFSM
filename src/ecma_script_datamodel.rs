@@ -8,26 +8,32 @@ use std::str::FromStr;
 use std::string::ToString;
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
-use std::{println as debug, println as info, println as warn, println as error};
+use std::{println as warn, println as error};
+
+#[cfg(test)]
+#[cfg(feature = "Debug")]
+use std::println as debug;
 
 use crate::ArgOption;
 use boa_engine::context::ContextBuilder;
-use boa_engine::object::builtins::JsMap;
+use boa_engine::object::builtins::{JsArray, JsMap};
 use boa_engine::object::ObjectInitializer;
-use boa_engine::property::{Attribute, PropertyDescriptor};
+use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::value::Type;
-use boa_engine::{js_string, native_function::NativeFunction, Context, JsError, JsValue, Source};
+use boa_engine::{js_string, native_function::NativeFunction, Context, JsBigInt, JsError, JsValue, Source};
 use boa_engine::{JsArgs, JsData, JsResult};
 use boa_gc::{empty_trace, Finalize, Trace};
 
 #[cfg(not(test))]
-use log::{debug, error, info, warn};
+use log::{error, warn};
+
+#[cfg(feature = "Debug")]
+use log::debug;
 
 use crate::datamodel::{
-    Data, DataStore, Datamodel, GlobalDataAccess, EVENT_VARIABLE_FIELD_DATA,
+    Data, DataStore, Datamodel, DatamodelFactory, GlobalDataArc, EVENT_VARIABLE_FIELD_DATA,
     EVENT_VARIABLE_FIELD_INVOKE_ID, EVENT_VARIABLE_FIELD_NAME, EVENT_VARIABLE_FIELD_ORIGIN,
-    EVENT_VARIABLE_FIELD_ORIGIN_TYPE, EVENT_VARIABLE_FIELD_SEND_ID, EVENT_VARIABLE_FIELD_TYPE,
-    EVENT_VARIABLE_NAME,
+    EVENT_VARIABLE_FIELD_ORIGIN_TYPE, EVENT_VARIABLE_FIELD_SEND_ID, EVENT_VARIABLE_FIELD_TYPE, EVENT_VARIABLE_NAME,
 };
 use crate::event_io_processor::{EventIOProcessor, SYS_IO_PROCESSORS};
 
@@ -53,10 +59,22 @@ pub static ECMA_STRICT_ARGUMENT: ArgOption = ArgOption {
 
 pub struct ECMAScriptDatamodel {
     pub data: DataStore,
-    pub global_data: GlobalDataAccess,
+    pub global_data: GlobalDataArc,
     pub context: Context,
     pub tracer: Option<Box<dyn ExecutableContentTracer>>,
     pub strict_mode: bool,
+}
+
+pub struct ECMAScriptDatamodelFactory {}
+
+impl DatamodelFactory for ECMAScriptDatamodelFactory {
+    fn create(&mut self, global_data: GlobalDataArc, options: &HashMap<String, String>) -> Box<dyn Datamodel> {
+        let mut ecma = Box::new(ECMAScriptDatamodel::new(global_data));
+        for (key, value) in options {
+            ecma.set_option(key.as_str(), value.as_str());
+        }
+        ecma
+    }
 }
 
 fn js_to_string(jv: &JsValue, ctx: &mut Context) -> String {
@@ -75,7 +93,7 @@ fn option_to_js_value(val: &Option<String>) -> JsValue {
 
 #[derive(JsData, Finalize)]
 struct FsmJSWrapper {
-    pub global_data: GlobalDataAccess,
+    pub global_data: GlobalDataArc,
     pub state_name_to_id: HashMap<String, StateId>,
 }
 
@@ -86,7 +104,7 @@ unsafe impl Trace for FsmJSWrapper {
 }
 
 impl FsmJSWrapper {
-    fn new(gd: GlobalDataAccess) -> FsmJSWrapper {
+    fn new(gd: GlobalDataArc) -> FsmJSWrapper {
         FsmJSWrapper {
             global_data: gd,
             state_name_to_id: HashMap::new(),
@@ -95,7 +113,7 @@ impl FsmJSWrapper {
 }
 
 impl ECMAScriptDatamodel {
-    pub fn new(global_data: GlobalDataAccess) -> ECMAScriptDatamodel {
+    pub fn new(global_data: GlobalDataArc) -> ECMAScriptDatamodel {
         ECMAScriptDatamodel {
             data: DataStore::new(),
             global_data,
@@ -125,28 +143,26 @@ impl ECMAScriptDatamodel {
     pub fn set_from_data_store(&mut self, data: &DataStore, set_data: bool) {
         for (name, data) in &data.values {
             if set_data {
-                match &data.value {
-                    None => {
-                        self.set_js_property(name.as_str(), JsValue::Null);
-                    }
-                    Some(dv) => {
-                        let rs = self.context.eval(Source::from_bytes(dv.as_str()));
-                        match rs {
-                            Ok(val) => {
-                                self.set_js_property(name.as_str(), val);
-                            }
-                            Err(err) => {
-                                error!("Error on Initialize '{}': {}", name, err);
-                                // W3C says:
-                                // If the value specified for a <data> element (by 'src', children, or
-                                // the environment) is not a legal data value, the SCXML Processor MUST
-                                // raise place error.execution in the internal event queue and MUST
-                                // create an empty data element in the data model with the specified id.
-                                self.set_js_property(name.as_str(), JsValue::Undefined);
-                                self.internal_error_execution();
-                            }
+                if let Data::String(dv) = data {
+                    let rs = self.context.eval(Source::from_bytes(dv.as_str()));
+                    match rs {
+                        Ok(val) => {
+                            self.set_js_property(name.as_str(), val);
+                        }
+                        Err(err) => {
+                            error!("Error on Initialize '{}': {}", name, err);
+                            // W3C says:
+                            // If the value specified for a <data> element (by 'src', children, or
+                            // the environment) is not a legal data value, the SCXML Processor MUST
+                            // raise place error.execution in the internal event queue and MUST
+                            // create an empty data element in the data model with the specified id.
+                            self.set_js_property(name.as_str(), JsValue::Undefined);
+                            self.internal_error_execution();
                         }
                     }
+                } else {
+                    let djs = Self::data_value_to_js(data, &mut self.context);
+                    self.set_js_property(name.as_str(), djs);
                 }
             } else {
                 self.set_js_property(name.as_str(), JsValue::Undefined);
@@ -253,11 +269,147 @@ impl ECMAScriptDatamodel {
         r
     }
 
-    fn in_configuration(
-        _this: &JsValue,
-        args: &[JsValue],
-        context: &mut Context,
-    ) -> JsResult<JsValue> {
+    pub fn data_value_to_js(data: &Data, context: &mut Context) -> JsValue {
+        match data {
+            Data::Null() => JsValue::Null,
+            Data::Integer(v) => JsValue::BigInt(JsBigInt::from(*v)),
+            Data::Double(v) => JsValue::Rational(*v),
+            Data::Boolean(v) => JsValue::Boolean(*v),
+            Data::String(v) => JsValue::String(js_string!(v.clone())),
+            Data::Array(v) => {
+                let js_array = JsArray::new(context);
+                for d in v {
+                    let djs = Self::data_value_to_js(d, context);
+                    let _ = js_array.push(djs, context);
+                }
+                JsValue::from(js_array)
+            }
+            Data::Map(v) => {
+                let js_map = JsMap::new(context);
+                for (key, d) in v {
+                    let djs = Self::data_value_to_js(d, context);
+                    let _ = js_map.set(js_string!(key.clone()), djs, context);
+                }
+                JsValue::from(js_map)
+            }
+        }
+    }
+
+    pub fn js_to_data_value(value: &JsValue, ctx: &mut Context) -> Option<Data> {
+        #[cfg(feature = "Debug")]
+        debug!("js2d {:?} -> {:?}", value, value.get_type());
+        match value.get_type() {
+            Type::Undefined => None,
+            Type::Null => Some(Data::Null()),
+            Type::Boolean => Some(Data::Boolean(value.as_boolean().unwrap())),
+            Type::Number => Some(Data::Double(value.as_number().unwrap())),
+            Type::Symbol | Type::String => Some(Data::String(js_to_string(value, ctx))),
+            Type::BigInt => match value.to_big_int64(ctx) {
+                Ok(val) => Some(Data::Integer(val)),
+                Err(err) => {
+                    error!("Can't converted '{:?}' to Data::Integer: {}", value, err);
+                    Some(Data::Null())
+                }
+            },
+            Type::Object => match value.to_object(ctx) {
+                Ok(obj) => {
+                    if obj.is_array() {
+                        let ar = JsArray::from_object(obj.clone()).unwrap();
+                        let len = ar.length(ctx).unwrap() as usize;
+                        #[cfg(feature = "Debug")]
+                        debug!("js2d array #{} >>", len);
+                        let mut dv = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let v = ar.get(i, ctx).unwrap();
+                            if let Some(av) = Self::js_to_data_value(&v, ctx) {
+                                dv.push(av)
+                            }
+                        }
+                        #[cfg(feature = "Debug")]
+                        debug!("<< js2d array #{}", dv.len());
+                        Some(Data::Array(dv))
+                    } else {
+                        let keys = obj.own_property_keys(ctx).unwrap();
+                        #[cfg(feature = "Debug")]
+                        debug!("js2d object #{} >>", keys.len());
+                        let mut dvm = HashMap::with_capacity(keys.len());
+                        for key in &keys {
+                            let name = match key {
+                                PropertyKey::String(ref name) => name.to_std_string().unwrap(),
+                                PropertyKey::Symbol(ref name) => name.fn_name().to_std_string().unwrap(),
+                                PropertyKey::Index(idx) => idx.get().to_string(),
+                            };
+                            #[cfg(feature = "Debug")]
+                            debug!("key '{}'", key);
+                            let js = obj.get(key.clone(), ctx).unwrap();
+                            match Self::js_to_data_value(&js, ctx) {
+                                None => {}
+                                Some(dt) => {
+                                    dvm.insert(name, dt);
+                                }
+                            }
+                        }
+                        #[cfg(feature = "Debug")]
+                        debug!("<< js2d object #{}", dvm.len());
+                        Some(Data::Map(dvm))
+                    }
+                }
+                Err(err) => {
+                    error!("Can't converted '{:?}' to Data: {}", value, err);
+                    Some(Data::Null())
+                }
+            },
+        }
+    }
+
+    fn call_action(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+        let mut arg_list = Vec::<Data>::with_capacity(0);
+        let action_name = js_to_string(args.get_or_undefined(0), ctx);
+        {
+            let arguments = args.get_or_undefined(1);
+
+            if let Some(obj) = arguments.as_object() {
+                if obj.is_array() {
+                    let ar = JsArray::from_object(obj.clone()).unwrap();
+                    let len = ar.length(ctx).unwrap() as usize;
+                    arg_list.reserve(len);
+                    for i in 0..len {
+                        let v = ar.get(i, ctx).unwrap();
+                        if let Some(av) = Self::js_to_data_value(&v, ctx) {
+                            arg_list.push(av)
+                        }
+                    }
+                } else {
+                    error!("Arguments must be specified as Array: {:?}", obj);
+                }
+            } else {
+                error!("Arguments must be specified as Array: {:?}", arguments);
+            }
+        }
+        let r = if let Some(fsm) = ctx.get_data::<FsmJSWrapper>() {
+            let data = fsm.global_data.lock();
+            let rt = if let Some(action) = data
+                .actions
+                .actions
+                .lock()
+                .unwrap()
+                .get_mut(action_name.as_str())
+            {
+                action.execute(&arg_list, &fsm.global_data)
+            } else {
+                Err("Action not found".to_string())
+            };
+            rt
+        } else {
+            Err("Failed".to_string())
+        };
+        match r {
+            Ok(v) => Ok(Self::data_value_to_js(&v, ctx)),
+            Err(v) => Err(JsError::from_opaque(JsValue::from(js_string!(v)))),
+        }
+    }
+
+    fn in_configuration(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let state = args.get_or_undefined(0);
 
         if let Ok(name) = state.to_string(context) {
@@ -281,17 +433,16 @@ impl ECMAScriptDatamodel {
         for arg in args {
             msg.push_str(js_to_string(arg, ctx).as_str());
         }
-        #[cfg(feature = "Debug")]
-        debug!("{}", msg);
+        println!("{}", msg);
         Ok(JsValue::Null)
     }
 }
 
 impl Datamodel for ECMAScriptDatamodel {
-    fn global(&mut self) -> &mut GlobalDataAccess {
+    fn global(&mut self) -> &mut GlobalDataArc {
         &mut self.global_data
     }
-    fn global_s(&self) -> &GlobalDataAccess {
+    fn global_s(&self) -> &GlobalDataArc {
         &self.global_data
     }
 
@@ -299,9 +450,33 @@ impl Datamodel for ECMAScriptDatamodel {
         ECMA_SCRIPT
     }
 
-    fn implement_mandatory_functionality(&mut self, fsm: &mut Fsm) {
+    fn add_functions(&mut self, fsm: &mut Fsm) {
         let session_id = self.global_s().lock().session_id;
+
+        let mut functions = String::new();
+        for name in self.global_s().lock().actions.lock().keys() {
+            functions.push_str(
+                format!(
+                    "function {}(){{ return __action('{}', Array.from(arguments)); }}\n",
+                    name, name
+                )
+                .as_str(),
+            );
+        }
+
         let ctx = &mut self.context;
+
+        // Implement "action" function.
+        let _ = ctx.register_global_callable(
+            js_string!("__action"),
+            2,
+            NativeFunction::from_copy_closure(Self::call_action),
+        );
+
+        let r = ctx.eval(Source::from_bytes(functions.as_str()));
+        if let Err(err) = r {
+            error!("Failed to add actions: {}", err);
+        }
 
         // Implement "In" function.
         let _ = ctx.register_global_callable(
@@ -340,11 +515,7 @@ impl Datamodel for ECMAScriptDatamodel {
                 let processor_js = JsMap::new(ctx);
                 let location = js_string!(processor.lock().unwrap().get_location(session_id));
                 _ = processor_js.create_data_property(js_string!("location"), location, ctx);
-                _ = io_processors_js.create_data_property(
-                    js_string!(name.as_str()),
-                    processor_js,
-                    ctx,
-                );
+                _ = io_processors_js.create_data_property(js_string!(name.as_str()), processor_js, ctx);
             }
             let r = self.context.global_object().define_property_or_throw(
                 js_string!(SYS_IO_PROCESSORS),
@@ -389,9 +560,9 @@ impl Datamodel for ECMAScriptDatamodel {
     }
 
     fn set(self: &mut ECMAScriptDatamodel, name: &str, data: Data) {
-        let str_val = data.to_string().clone();
+        let v = Self::data_value_to_js(&data, &mut self.context);
+        self.set_js_property(name, v);
         self.data.set(name, data);
-        self.set_js_property(name, js_string!(str_val));
     }
 
     fn set_event(&mut self, event: &crate::fsm::Event) {
@@ -401,13 +572,18 @@ impl Datamodel for ECMAScriptDatamodel {
                 Some(c) => JsValue::String(js_string!(c.clone())),
             },
             Some(pv) => {
-                let mut data_object_initializer = ObjectInitializer::new(&mut self.context);
+                let ctx = &mut self.context;
+                let mut data = Vec::with_capacity(pv.len());
+
                 for pair in pv.iter() {
-                    data_object_initializer.property(
+                    data.push((
                         js_string!(pair.name.clone()),
-                        js_string!(pair.value.to_string()),
-                        Attribute::all(),
-                    );
+                        Self::data_value_to_js(&pair.value, ctx),
+                    ));
+                }
+                let mut data_object_initializer = ObjectInitializer::new(ctx);
+                for (dn, dv) in data {
+                    data_object_initializer.property(dn, dv, Attribute::all());
                 }
                 JsValue::Object(data_object_initializer.build())
             }
@@ -487,7 +663,7 @@ impl Datamodel for ECMAScriptDatamodel {
                 self.internal_error_execution();
                 Err(msg)
             }
-            Ok(val) => Ok(Data::new_moved(val)),
+            Ok(val) => Ok(Data::String(val)),
         }
     }
 
@@ -515,7 +691,7 @@ impl Datamodel for ECMAScriptDatamodel {
     fn clear(self: &mut ECMAScriptDatamodel) {}
 
     fn log(&mut self, msg: &str) {
-        info!("Log: {}", msg);
+        println!("{}", msg);
     }
 
     fn execute(&mut self, script: &str) -> Result<String, String> {
@@ -544,11 +720,10 @@ impl Datamodel for ECMAScriptDatamodel {
                         if self.assign_internal(item_name, "null", true) {
                             for item_prop in p.index_property_values() {
                                 // Skip the last "length" element
-                                if item_prop.enumerable().is_some()
-                                    && item_prop.enumerable().unwrap()
-                                {
+                                if item_prop.enumerable().is_some() && item_prop.enumerable().unwrap() {
                                     match item_prop.value() {
                                         Some(item) => {
+                                            #[cfg(feature = "Debug")]
                                             debug!("ForEach: #{} {}={:?}", idx, item_name, item);
                                             let str = js_to_string(item, &mut self.context);
                                             if self.assign(item_name, str.as_str()) {
@@ -620,6 +795,7 @@ mod tests {
 
     use crate::scxml_reader;
     use crate::test::run_test_manual;
+    #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
 
     #[test]
@@ -671,6 +847,7 @@ mod tests {
             &HashMap::new(),
             fsm,
             &Vec::new(),
+            #[cfg(feature = "Trace")]
             TraceMode::STATES,
             2000u64,
             &final_expected_configuration,

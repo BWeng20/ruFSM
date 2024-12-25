@@ -8,6 +8,7 @@ use byteorder::WriteBytesExt;
 #[cfg(feature = "Debug_Serializer")]
 use log::debug;
 
+use crate::datamodel::Data;
 use log::error;
 use std::io::Write;
 
@@ -77,6 +78,45 @@ impl<W: Write> ProtocolWriter<W> for DefaultProtocolWriter<W> {
         } else if self.ok {
             let r = self.writer.write_u8(FSM_PROTOCOL_TYPE_OPT_STRING_NONE);
             self.eval_result(r);
+        }
+    }
+
+    fn write_data_value(&mut self, value: &Data) {
+        match value {
+            Data::Integer(val) => {
+                self.write_u8(1);
+                self.write_str(val.to_string().as_str());
+            }
+            Data::Double(val) => {
+                self.write_u8(2);
+                self.write_str(val.to_string().as_str());
+            }
+            Data::String(val) => {
+                self.write_u8(3);
+                self.write_str(val.as_str());
+            }
+            Data::Boolean(val) => {
+                self.write_u8(4);
+                self.write_boolean(*val);
+            }
+            Data::Array(val) => {
+                self.write_u8(5);
+                self.write_usize(val.len());
+                for v in val {
+                    self.write_data_value(v);
+                }
+            }
+            Data::Map(val) => {
+                self.write_u8(6);
+                self.write_usize(val.len());
+                for (key, v) in val {
+                    self.write_str(key.as_str());
+                    self.write_data_value(v);
+                }
+            }
+            Data::Null() => {
+                self.write_u8(0);
+            }
         }
     }
 
