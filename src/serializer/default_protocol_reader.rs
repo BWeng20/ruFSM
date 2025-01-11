@@ -9,7 +9,7 @@ use std::collections::HashMap;
 #[cfg(feature = "Debug_Serializer")]
 use log::debug;
 
-use crate::datamodel::Data;
+use crate::datamodel::{Data, SourceCode};
 use log::error;
 use std::io::Read;
 
@@ -97,6 +97,69 @@ impl<R: Read> DefaultProtocolReader<R> {
                 }
             }
             length -= 1;
+        }
+    }
+
+    fn read_data_value_payload(&mut self, what: u8) -> Data {
+        match what {
+            0 => Data::Null(),
+            1 => {
+                let rv = self.read_string();
+                match rv.parse::<i64>() {
+                    Ok(val) => Data::Integer(val),
+                    Err(err) => {
+                        self.error(format!("Protocol error in Integer data value: {} -> {}", rv, err).as_str());
+                        self.ok = false;
+                        Data::Null()
+                    }
+                }
+            }
+            2 => {
+                let rv = self.read_string();
+                match rv.parse::<f64>() {
+                    Ok(val) => Data::Double(val),
+                    Err(err) => {
+                        self.error(format!("Protocol error in Double data value: {} -> {}", rv, err).as_str());
+                        self.ok = false;
+                        Data::Null()
+                    }
+                }
+            }
+            3 => Data::String(self.read_string()),
+            4 => Data::Boolean(self.read_boolean()),
+            5 => {
+                let len = self.read_usize();
+                let mut val = Vec::with_capacity(len);
+                for _i in 0..len {
+                    val.push(self.read_data_arc());
+                }
+                Data::Array(val)
+            }
+            6 => {
+                let len = self.read_usize();
+                let mut val = HashMap::with_capacity(len);
+                for _i in 0..len {
+                    let k = self.read_string();
+                    val.insert(k, self.read_data_arc());
+                }
+                Data::Map(val)
+            }
+            7 => {
+                let k = self.read_string();
+                Data::Error(k)
+            }
+            8 => {
+                let k = self.read_string();
+                let id = self.read_usize();
+                Data::Source(SourceCode::new(k.as_str(), id))
+            }
+            9 => Data::None(),
+
+            _ => {
+                self.error(format!("Protocol error in data value: unknown variant {}", what).as_str());
+                self.ok = false;
+                Data::Null()
+            }
         }
     }
 
@@ -257,57 +320,9 @@ impl<R: Read> ProtocolReader<R> for DefaultProtocolReader<R> {
         None
     }
 
-    fn read_data_value(&mut self) -> Data {
+    fn read_data(&mut self) -> Data {
         let what = self.read_u8();
-        match what {
-            0 => Data::Null(),
-            1 => {
-                let rv = self.read_string();
-                match rv.parse::<i64>() {
-                    Ok(val) => Data::Integer(val),
-                    Err(err) => {
-                        self.error(format!("Protocol error in Integer data value: {} -> {}", rv, err).as_str());
-                        self.ok = false;
-                        Data::Null()
-                    }
-                }
-            }
-            2 => {
-                let rv = self.read_string();
-                match rv.parse::<f64>() {
-                    Ok(val) => Data::Double(val),
-                    Err(err) => {
-                        self.error(format!("Protocol error in Double data value: {} -> {}", rv, err).as_str());
-                        self.ok = false;
-                        Data::Null()
-                    }
-                }
-            }
-            3 => Data::String(self.read_string()),
-            4 => Data::Boolean(self.read_boolean()),
-            5 => {
-                let len = self.read_usize();
-                let mut val = Vec::with_capacity(len);
-                for _i in 0..len {
-                    val.push(self.read_data_value());
-                }
-                Data::Array(val)
-            }
-            6 => {
-                let len = self.read_usize();
-                let mut val = HashMap::with_capacity(len);
-                for _i in 0..len {
-                    let k = self.read_string();
-                    val.insert(k, self.read_data_value());
-                }
-                Data::Map(val)
-            }
-            _ => {
-                self.error(format!("Protocol error in data value: unknown variant {}", what).as_str());
-                self.ok = false;
-                Data::Null()
-            }
-        }
+        self.read_data_value_payload(what)
     }
 
     fn read_string(&mut self) -> String {

@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::println as debug;
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::{env, mem, str, string::String};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, mem, str, string::String};
 
+use crate::datamodel::{create_data_arc, Data, SourceCode};
 use crate::ArgOption;
 #[cfg(feature = "Debug_Reader")]
 #[cfg(not(test))]
@@ -24,7 +25,6 @@ use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-use crate::datamodel::Data;
 use crate::executable_content::{
     get_opt_executable_content_as, get_safe_executable_content_as, parse_duration_to_milliseconds, Assign, Cancel,
     ExecutableContent, Expression, ForEach, If, Log, Raise, SendParameters,
@@ -43,6 +43,7 @@ pub type AttributeMap = HashMap<String, String>;
 pub type XReader<'a> = Reader<&'a [u8]>;
 
 static DOC_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
+static SOURCE_ID_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 pub static INCLUDE_PATH_ARGUMENT_OPTION: ArgOption = ArgOption {
     name: "includePaths",
@@ -378,6 +379,20 @@ impl ReaderState {
     fn generate_name(&mut self) -> String {
         self.id_count += 1;
         format!("__id{}", self.id_count)
+    }
+
+    fn create_source(&mut self, src: &str) -> Data {
+        Data::Source(SourceCode::new(
+            src,
+            SOURCE_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ))
+    }
+
+    fn create_source_moved(&mut self, src: String) -> Data {
+        Data::Source(SourceCode::new_move(
+            src,
+            SOURCE_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ))
     }
 
     fn parse_location_expressions(&mut self, location_expr: &str, targets: &mut Vec<String>) {
@@ -783,7 +798,7 @@ impl ReaderState {
         // but must not have both. Furthermore, if either attribute is present, the element must not have any children.
         // Thus 'src', 'expr' and children are mutually exclusive in the <data> element.
 
-        if src.is_some() {
+        let data_value = if src.is_some() {
             if !(expr.is_none() && content.is_empty()) {
                 panic!(
                     "{} shall have only {}, {} or children, but not some combination of it.",
@@ -802,7 +817,7 @@ impl ReaderState {
                     #[cfg(feature = "Debug_Reader")]
 
                     debug!("src='{}':\n{}", src.unwrap(), source);
-                    self.get_current_state().data.set(id, Data::String(source));
+                    source
                 }
                 Err(e) => {
                     panic!("Can't read data source '{}'. {}", src.unwrap(), e);
@@ -815,14 +830,16 @@ impl ReaderState {
                     TAG_DATA, ATTR_SRC, ATTR_EXPR
                 );
             }
-            self.get_current_state()
-                .data
-                .set(id, Data::String(expr.unwrap().clone()));
+            expr.unwrap().clone()
         } else if !content.is_empty() {
-            self.get_current_state().data.set(id, Data::String(content));
+            content
         } else {
-            self.get_current_state().data.set(id, Data::Null());
-        }
+            "".to_string()
+        };
+        let src = self.create_source(data_value.as_str());
+        self.get_current_state()
+            .data
+            .insert(id.to_string(), create_data_arc(src));
     }
 
     /// A "initial" element started (the element, not the attribute)
@@ -843,18 +860,18 @@ impl ReaderState {
         let mut invoke = Invoke::new();
 
         if let Some(type_opt) = attr.get(ATTR_TYPE) {
-            invoke.type_name.clone_from(type_opt);
+            invoke.type_name = self.create_source(type_opt.as_str());
         }
         if let Some(typeexpr) = attr.get(ATTR_TYPEEXPR) {
-            invoke.type_expr.clone_from(typeexpr);
+            invoke.type_expr = self.create_source(typeexpr.as_str());
         }
 
         // W3c: Must not occur with the 'srcexpr' attribute or the <content> element.
         if let Some(src) = attr.get(ATTR_SRC) {
-            invoke.src.clone_from(src);
+            invoke.src = self.create_source(src);
         }
         if let Some(srcexpr) = attr.get(ATTR_SRCEXPR) {
-            invoke.src_expr.clone_from(srcexpr);
+            invoke.src_expr = self.create_source(srcexpr.as_str());
         }
 
         // TODO--
@@ -938,7 +955,7 @@ impl ReaderState {
 
         let cond = attr.get(ATTR_COND);
         if cond.is_some() {
-            t.cond = Some(cond.unwrap().clone());
+            t.cond = self.create_source(cond.unwrap().as_str());
         }
 
         let target = attr.get(ATTR_TARGET);
@@ -1013,7 +1030,7 @@ impl ReaderState {
                 Ok(source) => {
                     #[cfg(feature = "Debug_Reader")]
                     debug!("src='{}':\n{}", file_src, source);
-                    s.content = source;
+                    s.content = self.create_source_moved(source);
                 }
                 Err(e) => {
                     panic!("Can't read script '{}'. {}", file_src, e);
@@ -1033,7 +1050,7 @@ impl ReaderState {
             if !s.content.is_empty() {
                 panic!("<script> with 'src' attribute shall not have content.")
             }
-            s.content = src.to_string();
+            s.content = self.create_source_moved(src.to_string());
         }
 
         self.add_executable_content(Box::new(s));
@@ -1057,8 +1074,7 @@ impl ReaderState {
 
         let ec_id = self.current_executable_content;
         let mut fe = ForEach::new();
-        fe.array
-            .clone_from(Self::get_required_attr(TAG_FOR_EACH, ATTR_ARRAY, attr));
+        fe.array = self.create_source(Self::get_required_attr(TAG_FOR_EACH, ATTR_ARRAY, attr));
         fe.item
             .clone_from(Self::get_required_attr(TAG_FOR_EACH, ATTR_ITEM, attr));
         if let Some(index) = attr.get(ATTR_INDEX) {
@@ -1111,7 +1127,7 @@ impl ReaderState {
             }
             cancel.send_id.clone_from(sendid_value);
         } else if let Some(sendidexpr_value) = sendidexpr {
-            cancel.send_id_expr.clone_from(sendidexpr_value);
+            cancel.send_id_expr = self.create_source(sendidexpr_value);
         } else {
             panic!(
                 "{}: attribute {} or {} must be given",
@@ -1158,7 +1174,7 @@ impl ReaderState {
             ],
         );
 
-        let ec_if = If::new(Self::get_required_attr(TAG_IF, ATTR_COND, attr));
+        let ec_if = If::new(self.create_source(Self::get_required_attr(TAG_IF, ATTR_COND, attr)));
         self.add_executable_content(Box::new(ec_if));
         let if_id = self.current_executable_content;
 
@@ -1196,7 +1212,7 @@ impl ReaderState {
         let else_id = self.current_executable_content;
 
         // Add new "if"
-        let else_if = If::new(Self::get_required_attr(TAG_IF, ATTR_COND, attr));
+        let else_if = If::new(self.create_source(Self::get_required_attr(TAG_IF, ATTR_COND, attr)));
         self.add_executable_content(Box::new(else_if));
 
         let else_if_content_id = self.start_executable_content_region(true, TAG_ELSEIF);
@@ -1290,9 +1306,9 @@ impl ReaderState {
                     TAG_SEND, ATTR_EVENT, ATTR_EVENTEXPR
                 );
             }
-            send_params.event.clone_from(event_value);
+            send_params.event = self.create_source(event_value);
         } else if let Some(eventexpr_value) = eventexpr {
-            send_params.event_expr.clone_from(eventexpr_value);
+            send_params.event_expr = self.create_source(eventexpr_value);
         }
 
         let target = attr.get(ATTR_TARGET);
@@ -1304,9 +1320,9 @@ impl ReaderState {
                     TAG_SEND, ATTR_TARGET, ATTR_TARGETEXPR
                 );
             }
-            send_params.target.clone_from(target_val);
+            send_params.target = self.create_source(target_val);
         } else if let Some(targetexpr_value) = targetexpr {
-            send_params.target_expr.clone_from(targetexpr_value);
+            send_params.target_expr = self.create_source(targetexpr_value);
         }
 
         let type_attr = attr.get(ATTR_TYPE);
@@ -1318,9 +1334,9 @@ impl ReaderState {
                     TAG_SEND, ATTR_TYPE, ATTR_TYPEEXPR
                 );
             }
-            send_params.type_value.clone_from(type_attr_value);
+            send_params.type_value = self.create_source(type_attr_value);
         } else if let Some(typeexpr_value) = typeexpr {
-            send_params.type_expr.clone_from(typeexpr_value);
+            send_params.type_expr = self.create_source(typeexpr_value);
         }
 
         let id = attr.get(ATTR_ID);
@@ -1347,7 +1363,7 @@ impl ReaderState {
                     TAG_SEND, ATTR_DELAY, ATTR_DELAYEXPR
                 );
             }
-            send_params.delay_expr.clone_from(delay_expr_attr_value);
+            send_params.delay_expr = self.create_source(delay_expr_attr_value);
         } else if delay_attr.is_some() {
             if (!delay_attr.unwrap().is_empty()) && type_attr.is_some() && type_attr.unwrap().eq(TARGET_INTERNAL) {
                 panic!(
@@ -1493,7 +1509,7 @@ impl ReaderState {
                     TAG_PARAM, ATTR_LOCATION, ATTR_EXPR
                 );
             }
-            param.location.clone_from(location_value);
+            param.location = location_value.to_string();
         }
 
         match parent_tag.as_str() {
@@ -1542,7 +1558,8 @@ impl ReaderState {
         let label = attr.get(ATTR_LABEL);
         let expr = attr.get(ATTR_EXPR);
         if let Some(exprs) = expr {
-            self.add_executable_content(Box::new(Log::new(&label, exprs.as_str())));
+            let expression = self.create_source(exprs.as_str());
+            self.add_executable_content(Box::new(Log::new(&label, expression)));
         }
     }
 
@@ -1560,13 +1577,11 @@ impl ReaderState {
         );
 
         let mut assign = Assign::new();
-        assign
-            .location
-            .clone_from(Self::get_required_attr(TAG_ASSIGN, ATTR_LOCATION, attr));
+        assign.location = self.create_source(Self::get_required_attr(TAG_ASSIGN, ATTR_LOCATION, attr));
 
         let expr = attr.get(ATTR_EXPR);
         if let Some(expr_value) = expr {
-            assign.expr.clone_from(expr_value);
+            assign.expr = self.create_source(expr_value);
         }
 
         let assign_text = if has_content {
@@ -1586,7 +1601,7 @@ impl ReaderState {
             if !assign.expr.is_empty() {
                 panic!("<assign> with 'expr' attribute shall not have content.")
             }
-            assign.expr = assign_src.to_string();
+            assign.expr = self.create_source_moved(assign_src.to_string());
         }
 
         self.add_executable_content(Box::new(assign));
@@ -1944,9 +1959,13 @@ pub fn parse_from_uri(uri: String, include_paths: &[PathBuf]) -> Result<Box<Fsm>
             match r {
                 Ok(_m) => {
                     let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                    info!("'{}' (XML) loaded in {}ms", rs.fsm.name, end.as_millis()-start.as_millis() );
+                    info!(
+                        "'{}' (XML) loaded in {}ms",
+                        rs.fsm.name,
+                        end.as_millis() - start.as_millis()
+                    );
                     Ok(rs.fsm)
-                },
+                }
                 Err(e) => Err(e),
             }
         }

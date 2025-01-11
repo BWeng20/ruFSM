@@ -1,18 +1,26 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
+#[cfg(feature = "yaml-config")]
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-#[cfg(test)]
-use std::{println as error, println as info};
 use std::{process, thread};
 
 use crate::actions::ActionWrapper;
 use log::warn;
-#[cfg(not(test))]
+
+#[cfg(all(not(test), feature = "Debug", not(feature = "EnvLog")))]
+use std::{println as error, println as info};
+
+#[cfg(all(not(test), feature = "Debug", feature = "EnvLog"))]
 use log::{error, info};
+
+#[cfg(test)]
+use std::{println as error, println as info};
+
 #[cfg(feature = "json-config")]
 use serde::Deserialize;
 #[cfg(feature = "yaml-config")]
@@ -23,7 +31,9 @@ use crate::fsm::{Event, FinishMode, Fsm};
 use crate::fsm_executor::FsmExecutor;
 #[cfg(feature = "xml")]
 use crate::scxml_reader;
+#[cfg(feature = "serializer")]
 use crate::serializer::default_protocol_reader::DefaultProtocolReader;
+#[cfg(feature = "serializer")]
 use crate::serializer::fsm_reader::FsmReader;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
@@ -64,6 +74,7 @@ pub struct TestUseCase {
     pub include_paths: Vec<PathBuf>,
 }
 
+#[allow(unused_variables)]
 pub fn load_fsm(file_path: &str, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
     let extension = file_path.rsplit('.').next().unwrap_or_default();
 
@@ -245,10 +256,10 @@ pub fn run_test_manual_with_send(
     cb(session.sender);
 
     info!("FSM started. Waiting to terminate...");
-    if session.session_thread.is_none() {
+    if session.thread.is_none() {
         panic!("Internal error: session_thread not available")
     }
-    let _ = session.session_thread.unwrap().join();
+    let _ = session.thread.unwrap().join();
 
     match &watchdog_sender {
         Some(sender) => {
@@ -271,7 +282,7 @@ pub fn run_test_manual_with_send(
                 error!("FSM Session lost");
                 false
             }
-            Some(session) => match &session.global_data.lock().final_configuration {
+            Some(session) => match &session.global_data.lock().unwrap().final_configuration {
                 None => {
                     error!("Final Configuration not available");
                     false
