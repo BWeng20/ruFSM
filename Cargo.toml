@@ -37,7 +37,7 @@ name = "rufsm"
 path = "src/lib.rs"
 
 [features]
-default = [ "ECMAScriptModel", "RfsmExpressionModel", "xml", "serializer", "json-config", "BasicHttpEventIOProcessor", "Debug", "Trace" ]
+default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "ECMAScriptModel"]
 ECMAScriptModel = ["boa_engine", "boa_gc"]
 RfsmExpressionModel = ["ExpressionEngine"]
 BasicHttpEventIOProcessor = ["ureq", "rocket"]
@@ -51,9 +51,6 @@ ExpressionEngine = []
 
 # "Trace" enables the trace module, uses by the other trace features
 Trace = []
-
-# "TraceServer" enables the remote trace-server
-TraceServer = ["Trace"]
 
 # Enables debug output from scxml-reader
 Debug_Reader = []

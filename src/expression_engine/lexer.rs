@@ -111,7 +111,6 @@ impl ExpressionLexer {
             ';'
             => { true }
             _ => { false }
-
         }
     }
 
@@ -407,7 +406,8 @@ impl ExpressionLexer {
                             '\0' => {
                                 return Token::EOE;
                             }
-                            '?' | '+' | '-' | '*' | '<' | '>' | '=' | '%' | '/' | ':' | '!' | '&' | '|' => {
+                            '?' | '+' | '-' | '*' | '<' | '>' | '=' | '%' | '/' | ':' | '!'
+                            | '&' | '|' => {
                                 return self.read_operator(c);
                             }
                             '{' | '}' | '(' | ')' | '[' | ']' => {
@@ -545,7 +545,7 @@ mod tests {
         if let Token::Separator(d) = n3 {
             assert_eq!(d, '.');
         } else {
-            assert!(false);
+            panic!("expected separator token");
         }
 
         let n4 = l.next_name();
@@ -558,7 +558,7 @@ mod tests {
         if let Token::Separator(d) = n5 {
             assert_eq!(d, '.');
         } else {
-            assert!(false);
+            panic!("expected separator token");
         }
 
         let n6 = l.next_name();

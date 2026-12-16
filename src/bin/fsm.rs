@@ -3,17 +3,18 @@
 //!    rfsm \<scxml-file\> \[-trace flag\]
 extern crate core;
 
-use log::error;
-#[cfg(feature = "ECMAScriptModel")]
-use rufsm::datamodel::ecma_script::ECMA_STRICT_ARGUMENT;
 use std::io::{stdout, Write};
 use std::sync::mpsc::Sender;
 use std::{io, process, thread, time};
 
+use log::error;
+
 use rufsm::actions::ActionWrapper;
 #[cfg(feature = "Trace")]
 use rufsm::common::handle_trace;
-use rufsm::common::init_logging;
+use rufsm::common::{debug, init_logging};
+#[cfg(feature = "ECMAScriptModel")]
+use rufsm::datamodel::ecma_script::ECMA_STRICT_ARGUMENT;
 use rufsm::fsm::{Event, EventType};
 use rufsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "xml")]
@@ -113,7 +114,11 @@ async fn main_internal() {
     ]);
 
     #[cfg(feature = "Trace")]
-    let trace = TraceMode::from_arguments(&named_opt);
+    let trace = {
+        let trace = TraceMode::from_arguments(&named_opt);
+        debug!("TraceMode {}", trace);
+        trace
+    };
 
     if final_args.is_empty() {
         println!("Missing argument. Please specify one or more scxml file");
