@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 #[cfg(feature = "Debug")]
 use crate::common::debug;
@@ -66,10 +67,44 @@ pub trait EventIOProcessor: ToAny + Debug + Send {
 
     fn get_copy(&self) -> Box<dyn EventIOProcessor>;
 
+    /// Sets an option, see [set_global_options_from_arguments](crate::fsm_executor::FsmExecutor::set_global_options_from_arguments).\
+    /// All options are offered to all processors, unknown options have to be ignored.\
+    /// Returns an error message if the option is known, but the value is illegal.
+    fn set_option(&mut self, _name: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Sends the event to the target.\
     /// If this fails, the processor has to put the matching error ("error.communication" or
     /// "error.execution") in the internal queue of the sending session and returns false.
     fn send(&mut self, global: &GlobalDataArc, target: &str, event: Event) -> bool;
 
+    /// Returns true if "send" possibly has to wait, e.g. for the answer of a remote server.\
+    /// In this case "send" is called for a copy of the processor (see [get_copy](EventIOProcessor::get_copy)),
+    /// as other sessions can't use the processor while it is locked. Modifications of the processor
+    /// by "send" are lost if they are not shared with the copy.
+    fn is_send_blocking(&self) -> bool {
+        false
+    }
+
     fn shutdown(&mut self);
+}
+
+/// Sends an event by a processor that is shared with other sessions.\
+/// Has to be used instead of a direct call of [send](EventIOProcessor::send), to ensure that only
+/// the sending session has to wait.
+pub fn send_by_shared_processor(
+    processor: &Mutex<Box<dyn EventIOProcessor>>,
+    global: &GlobalDataArc,
+    target: &str,
+    event: Event,
+) -> bool {
+    let mut guard = processor.lock().unwrap();
+    if guard.is_send_blocking() {
+        let mut copy = guard.get_copy();
+        drop(guard);
+        copy.send(global, target, event)
+    } else {
+        guard.send(global, target, event)
+    }
 }

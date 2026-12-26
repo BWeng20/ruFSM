@@ -7,22 +7,49 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::IpAddr;
+use std::ops::Deref;
+use std::time::Duration;
 
+use rocket::data::{FromData, Limits};
+use rocket::figment::Figment;
+use rocket::form::Form;
 use rocket::http::ContentType;
+use rocket::outcome::Outcome;
 use rocket::response::content::RawHtml;
 use rocket::response::Responder;
-use rocket::{post, Shutdown};
+use rocket::{post, Build, Rocket, Shutdown};
 use rocket::{route, Request, Response};
 use rocket::{routes, Config};
+use serde_json::Value;
+use ureq::ErrorKind;
 
-use crate::common::{debug, error, info};
+use crate::common::{debug, error, info, ArgOption};
 use crate::datamodel::{Data, GlobalDataArc, BASIC_HTTP_EVENT_PROCESSOR};
 use crate::event_io_processor::{EventIOProcessor, ExternalQueueContainer};
 use crate::fsm::{Event, ParamPair, SessionId};
 use crate::fsm_executor::ExecutorStateArc;
 
 pub const SCXML_EVENT_NAME: &str = "_scxmleventname";
+
+/// Form parameter for the content of an event. Not used for sending anymore, but older versions do.
 pub const SCXML_EVENT_CONTENT: &str = "_content";
+
+/// Name of received events without "_scxmleventname".
+pub const DEFAULT_EVENT_NAME: &str = "HTTP.POST";
+
+/// Option for the maximum time in seconds to send an event, including the time to wait for the answer.
+/// Fractions are possible, 0 means no limit.\
+/// If the time is exceeded, the sending session gets "error.communication".
+pub const HTTP_TIMEOUT_OPTION: &str = "http:timeout";
+
+pub static HTTP_TIMEOUT_ARGUMENT: ArgOption = ArgOption {
+    name: HTTP_TIMEOUT_OPTION,
+    with_value: true,
+    required: false,
+};
+
+/// Used if [HTTP_TIMEOUT_OPTION] is not set.
+pub const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// IO Processor to server basic http request. \
 /// See /doc/W3C_SCXML_2024_07_13/index.html#BasicHTTPEventProcessor \
@@ -33,6 +60,8 @@ pub struct BasicHTTPEventIOProcessor {
     pub location: String,
     pub queues: ExternalQueueContainer,
     pub executor_state: ExecutorStateArc,
+    /// Maximum time to send an event. None if there is no limit. See [HTTP_TIMEOUT_OPTION].
+    pub timeout: Option<Duration>,
 }
 
 /// The parsed payload of a http request
@@ -43,14 +72,61 @@ struct Message {
     pub session: SessionId,
 }
 
-#[post("/scxml/<sessionid>", data = "<params>")]
+/// The body of a received message.
+enum Payload {
+    /// The parameters of a form.
+    Form(HashMap<String, String>),
+    /// The unmodified body for all other content types.
+    Text(String),
+}
+
+#[rocket::async_trait]
+impl<'r> FromData<'r> for Payload {
+    type Error = String;
+
+    async fn from_data(
+        req: &'r Request<'_>,
+        data: rocket::Data<'r>,
+    ) -> rocket::data::Outcome<'r, Self> {
+        if req
+            .content_type()
+            .is_some_and(|c| c.is_form() || c.is_form_data())
+        {
+            return match Form::<HashMap<String, String>>::from_data(req, data).await {
+                Outcome::Success(form) => Outcome::Success(Payload::Form(form.into_inner())),
+                Outcome::Error((status, errors)) => Outcome::Error((status, errors.to_string())),
+                Outcome::Forward(forward) => Outcome::Forward(forward),
+            };
+        }
+        // Same limit as for forms.
+        let limit = req.limits().get("form").unwrap_or(Limits::FORM);
+        match data.open(limit).into_string().await {
+            Ok(text) if text.is_complete() => Outcome::Success(Payload::Text(text.into_inner())),
+            Ok(_) => Outcome::Error((
+                rocket::http::Status::PayloadTooLarge,
+                "Message is too large".to_string(),
+            )),
+            Err(err) => Outcome::Error((rocket::http::Status::BadRequest, err.to_string())),
+        }
+    }
+}
+
+/// *W3C says*:\
+/// C.2.1 Receiving Events
+/// * If a single instance of the parameter '_scxmleventname' is present, the SCXML Processor MUST use its value as the
+///   name of the SCXML event that it raises.
+/// * If the parameter '_scxmleventname' is not present, the SCXML Processor MUST use the name of the HTTP method that
+///   was used to deliver the message as the name of the event that it raises.
+/// * The processor MUST use any message content other than '_scxmleventname' to populate _event.data.
+///
+/// If the body is not a form, the name of the event can be specified in the query part of the uri.
+#[post("/scxml/<sessionid>?<_scxmleventname>", data = "<payload>")]
 fn rocket_receive_event(
     sessionid: u32,
-    params: rocket::form::Form<HashMap<String, String>>,
+    _scxmleventname: Option<String>,
+    payload: Payload,
     executor_state: &rocket::State<ExecutorStateArc>,
 ) -> (rocket::http::Status, String) {
-    let form_data = params.into_inner();
-
     match executor_state.arc.lock() {
         Ok(state) => match state.sessions.get(&sessionid) {
             None => (
@@ -60,47 +136,50 @@ fn rocket_receive_event(
             Some(scxml_session) => {
                 let mut event = Event::new_external();
 
-                let mut event_name: Option<String> = None;
+                let mut event_name = _scxmleventname;
 
-                for (name, value) in form_data {
-                    match name.as_str() {
-                        SCXML_EVENT_NAME => {
-                            event_name = Some(value);
+                match payload {
+                    Payload::Text(text) => {
+                        if !text.is_empty() {
+                            event.content = Some(Data::String(text));
+                            event.content_is_text = true;
                         }
-                        SCXML_EVENT_CONTENT => {
-                            event.content = Some(Data::String(value));
-                        }
-                        _ => {
-                            if event.param_values.is_none() {
-                                event.param_values = Some(Vec::new());
+                    }
+                    Payload::Form(form_data) => {
+                        for (name, value) in form_data {
+                            match name.as_str() {
+                                SCXML_EVENT_NAME => {
+                                    event_name = Some(value);
+                                }
+                                SCXML_EVENT_CONTENT => {
+                                    event.content = Some(Data::String(value));
+                                    event.content_is_text = true;
+                                }
+                                _ => {
+                                    let pair = ParamPair {
+                                        name,
+                                        value: Data::String(value),
+                                    };
+                                    event.param_values.get_or_insert_with(Vec::new).push(pair);
+                                }
                             }
-                            let pair = ParamPair {
-                                name,
-                                value: Data::String(value),
-                            };
-                            event.param_values.as_mut().unwrap().push(pair);
                         }
                     }
                 }
-                match event_name {
-                    None => (
-                        rocket::http::Status::BadRequest,
-                        format!("Missing argument '{}'", SCXML_EVENT_NAME),
-                    ),
-                    Some(name) => {
-                        event.name = name;
+                // Older versions send an empty name if the event has no name.
+                event.name = event_name
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| DEFAULT_EVENT_NAME.to_string());
 
-                        debug!("Sending HTTP Event '{}' [{:?}]", event, event.param_values);
-                        match scxml_session.sender.send(Box::new(event)) {
-                            Ok(_) => (rocket::http::Status::Ok, "Event send".to_string()),
-                            Err(err) => {
-                                error!("Failed to Send Event: {}", err);
-                                (
-                                    rocket::http::Status::InternalServerError,
-                                    "Can't send".to_string(),
-                                )
-                            }
-                        }
+                debug!("Sending HTTP Event '{}' [{:?}]", event, event.param_values);
+                match scxml_session.sender.send(Box::new(event)) {
+                    Ok(_) => (rocket::http::Status::Ok, "Event send".to_string()),
+                    Err(err) => {
+                        error!("Failed to Send Event: {}", err);
+                        (
+                            rocket::http::Status::InternalServerError,
+                            "Can't send".to_string(),
+                        )
                     }
                 }
             }
@@ -112,6 +191,47 @@ fn rocket_receive_event(
                 "Can't lock".to_string(),
             )
         }
+    }
+}
+
+/// Converts data to JSON, with the same results as "JSON.stringify" in ECMAScript:
+/// * Whole numbers have no fraction.
+/// * Undefined members of maps are skipped.
+/// * Undefined elements of arrays and numbers that don't exist in JSON are replaced by null.
+fn data_to_json(data: &Data) -> Value {
+    match data {
+        Data::Integer(v) => Value::from(*v),
+        Data::Double(v) if v.fract() == 0.0 && v.abs() < 1e15 => Value::from(*v as i64),
+        Data::Double(v) => {
+            if !v.is_finite() {
+                error!("{} can't be represented in JSON, null is used", v);
+            }
+            Value::from(*v)
+        }
+        Data::Boolean(v) => Value::from(*v),
+        Data::Array(items) => items
+            .iter()
+            .map(|item| data_to_json(&item.lock().unwrap()))
+            .collect(),
+        Data::Map(members) => Value::Object(
+            members
+                .iter()
+                .map(|(name, member)| (name, member.lock().unwrap()))
+                .filter(|(_, member)| !matches!(member.deref(), Data::None()))
+                .map(|(name, member)| (name.clone(), data_to_json(&member)))
+                .collect(),
+        ),
+        Data::Null() | Data::None() => Value::Null,
+        Data::String(_) | Data::Error(_) | Data::Source(_) => Value::from(data.to_string()),
+    }
+}
+
+/// Get the text to transmit and true if it is JSON.\
+/// Only arrays and maps are converted, other values are sent as plain text.
+fn serialize_data(data: &Data) -> (String, bool) {
+    match data {
+        Data::Array(_) | Data::Map(_) => (data_to_json(data).to_string(), true),
+        _ => (data.to_string(), false),
     }
 }
 
@@ -246,6 +366,13 @@ fn rocket_welcome(execute_state: &rocket::State<ExecutorStateArc>) -> RawHtml<St
     RawHtml(page_source)
 }
 
+fn create_server(config: Figment, executor_state: ExecutorStateArc) -> Rocket<Build> {
+    rocket::custom(config).manage(executor_state).mount(
+        "/",
+        routes![rocket_welcome, rocket_receive_event, rocket_get_favicon],
+    )
+}
+
 impl BasicHTTPEventIOProcessor {
     pub async fn new(
         ip_addr: IpAddr,
@@ -262,15 +389,11 @@ impl BasicHTTPEventIOProcessor {
         let figment = figment.merge(Config::release_default());
 
         let figment = figment
-            .merge(("port", 5555))
+            .merge(("address", ip_addr))
+            .merge(("port", port))
             .merge(("shutdown.ctrlc", false));
 
-        let server = rocket::custom(figment)
-            .manage(es_clone)
-            .mount(
-                "/",
-                routes![rocket_welcome, rocket_receive_event, rocket_get_favicon],
-            )
+        let server = create_server(figment, es_clone)
             .ignite()
             .await
             .expect("server to launch");
@@ -285,6 +408,7 @@ impl BasicHTTPEventIOProcessor {
             location: format!("http://{}:{}/scxml/", location_name, port),
             queues: ExternalQueueContainer::new(),
             executor_state: execute_state,
+            timeout: Some(HTTP_DEFAULT_TIMEOUT),
         }
     }
 }
@@ -311,8 +435,27 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
             location: self.location.clone(),
             queues: self.queues.clone(),
             executor_state: self.executor_state.clone(),
+            timeout: self.timeout,
         };
         Box::new(b)
+    }
+
+    fn set_option(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == HTTP_TIMEOUT_OPTION {
+            let timeout = value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "Illegal value '{}' for option '{}', a number of seconds is expected",
+                        value, name
+                    )
+                })?;
+            self.timeout = Some(timeout).filter(|timeout| !timeout.is_zero());
+        }
+        Ok(())
     }
 
     /// *W3C says*:\
@@ -323,34 +466,89 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
     /// reconstruction, the Processor MUST serialize the data to JSON. Otherwise, the Processor MAY use platform-specific
     /// methods (including JSON despite the loss of information) to serialize the data.\
     /// The Processor SHOULD provide a warning if the serialization entails loss of information or if it is unable to serialize at all.
-    fn send(&mut self, _global: &GlobalDataArc, target: &str, event: Event) -> bool {
+    ///
+    /// C.2.2 Sending Events\
+    /// If neither the 'target' nor the 'targetexpr' attribute is specified, the SCXML Processor MUST add the event
+    /// error.communication to the internal event queue of the sending session.\
+    /// If the 'event' parameter of \<send> is defined, the SCXML Processor MUST use its value as the value of the HTTP
+    /// POST parameter _scxmleventname. [namelist and \<param>] MUST be mapped to HTTP POST parameters.\
+    /// If a \<content> child is present, the SCXML Processor MUST use its value as the body of the message.
+    ///
+    /// With \<content> there is no form, in this case _scxmleventname is added to the query part of the uri.
+    ///
+    /// 6.2.4 The Target of Send\
+    /// If the value of the 'target' or 'targetexpr' attribute is not supported or invalid, the Processor MUST place the
+    /// error error.execution on the internal event queue. If it is unable to dispatch the message, the Processor MUST
+    /// place the error error.communication on the internal event queue.
+    fn send(&mut self, global: &GlobalDataArc, target: &str, event: Event) -> bool {
         #[cfg(feature = "Debug")]
         debug!("Send HTTP Event {}", event.name);
 
-        let mut data = Vec::new();
-        data.push((SCXML_EVENT_NAME, event.name));
-        if let Some(parameters) = &event.param_values {
-            for e in parameters {
-                data.push((e.name.as_str(), e.value.to_string()));
-            }
+        if target.is_empty() {
+            error!("Send: No target for HTTP event '{}'", event.name);
+            global
+                .lock()
+                .unwrap()
+                .enqueue_internal(Event::error_communication(&event));
+            return false;
         }
-        if let Some(content) = &event.content {
-            data.push(("_content", content.to_string()));
-        }
-        // TODO: no other way to convert?
-        let form_data: Vec<(&str, &str)> = data
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
 
-        let r = ureq::post(target).send_form(form_data.as_slice());
+        let mut agent = ureq::builder();
+        if let Some(timeout) = self.timeout {
+            // The time to connect has a separate limit with a default of 30 seconds.
+            agent = agent.timeout_connect(timeout).timeout(timeout);
+        }
+        let mut request = agent.build().post(target);
+        let r = if let Some(content) = &event.content {
+            if !event.name.is_empty() {
+                request = request.query(SCXML_EVENT_NAME, event.name.as_str());
+            }
+            let (body, is_json) = serialize_data(content);
+            let content_type = if is_json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            request
+                .set("Content-Type", content_type)
+                .send_string(body.as_str())
+        } else {
+            let mut data = Vec::new();
+            if !event.name.is_empty() {
+                data.push((SCXML_EVENT_NAME, event.name.clone()));
+            }
+            if let Some(parameters) = &event.param_values {
+                for e in parameters {
+                    data.push((e.name.as_str(), serialize_data(&e.value).0));
+                }
+            }
+            // TODO: no other way to convert?
+            let form_data: Vec<(&str, &str)> = data
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            request.send_form(form_data.as_slice())
+        };
 
         match r {
-            Ok(_) => {}
+            Ok(_) => true,
             Err(err) => {
                 error!("Failed to send to {}. {}", target, err);
+                let error_event = match err.kind() {
+                    ErrorKind::InvalidUrl | ErrorKind::UnknownScheme => {
+                        Event::error_execution(&event.sendid, &event.invoke_id)
+                    }
+                    // Not reachable or the receiver rejected the event
+                    _ => Event::error_communication(&event),
+                };
+                global.lock().unwrap().enqueue_internal(error_event);
+                false
             }
         }
+    }
+
+    /// "send" waits for the answer of the server.
+    fn is_send_blocking(&self) -> bool {
         true
     }
 
@@ -359,5 +557,573 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
         self.shutdown_guard.clone().notify();
         // Shutdown all FSMs
         self.queues.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use rocket::http::{RawStr, Status};
+    use rocket::local::blocking::Client;
+
+    use super::*;
+    #[cfg(all(feature = "xml", feature = "RfsmExpressionModel"))]
+    use crate::actions::ActionWrapper;
+    use crate::datamodel::{create_data_arc, create_global_data_arc};
+    #[cfg(all(feature = "xml", feature = "RfsmExpressionModel"))]
+    use crate::fsm::FinishMode;
+    use crate::fsm::ScxmlSession;
+    use crate::fsm_executor::FsmExecutor;
+    #[cfg(feature = "Trace")]
+    use crate::tracer::TraceMode;
+
+    fn new_global_data() -> GlobalDataArc {
+        create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        )
+    }
+
+    /// Creates a state with session #1. The events of the session can be read from the receiver.
+    fn new_state_with_session() -> (ExecutorStateArc, Receiver<Box<Event>>) {
+        let state = FsmExecutor::new_without_io_processor().state;
+        let (sender, receiver) = channel();
+        let session = ScxmlSession::new_without_join_handle(
+            1,
+            sender,
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        );
+        state.lock().unwrap().sessions.insert(1, session);
+        (state, receiver)
+    }
+
+    fn get_params(event: &Event) -> Vec<(String, String)> {
+        let mut params: Vec<(String, String)> = event
+            .param_values
+            .iter()
+            .flatten()
+            .map(|p| (p.name.clone(), p.value.to_string()))
+            .collect();
+        params.sort();
+        params
+    }
+
+    /// Creates a processor without starting the server.
+    fn new_processor() -> BasicHTTPEventIOProcessor {
+        let server = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(rocket::custom(Config::figment()).ignite())
+            .unwrap();
+        BasicHTTPEventIOProcessor {
+            shutdown_guard: server.shutdown(),
+            location: String::new(),
+            queues: ExternalQueueContainer::new(),
+            executor_state: FsmExecutor::new_without_io_processor().state,
+            timeout: Some(HTTP_DEFAULT_TIMEOUT),
+        }
+    }
+
+    /// Starts a server that answers one request. Returns the uri and a receiver for the header and
+    /// the body of the request.
+    fn start_server(status: &'static str) -> (String, Receiver<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/", listener.local_addr().unwrap());
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            let (header, body) = loop {
+                let size = stream.read(&mut buffer).unwrap();
+                assert!(size > 0, "Request is not complete");
+                request.extend_from_slice(&buffer[..size]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some((header, body)) = text.split_once("\r\n\r\n") {
+                    let header = header.to_lowercase();
+                    let length: usize = header
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |length| length.trim().parse().unwrap());
+                    if body.len() >= length {
+                        break (header, body.to_string());
+                    }
+                }
+            };
+            let _ = sender.send((header, body));
+            write!(
+                stream,
+                "HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                status
+            )
+            .unwrap();
+        });
+        (uri, receiver)
+    }
+
+    #[test]
+    fn messages_are_sent_as_required() {
+        let form = "application/x-www-form-urlencoded";
+        let text = "text/plain; charset=utf-8";
+        let param = Some(("k", "a b"));
+        for (name, param, content, request_line, content_type, body) in [
+            (
+                "test",
+                param,
+                None,
+                "post / ",
+                form,
+                "_scxmleventname=test&k=a+b",
+            ),
+            ("test", None, None, "post / ", form, "_scxmleventname=test"),
+            // Without event name
+            ("", param, None, "post / ", form, "k=a+b"),
+            (
+                "",
+                Some((SCXML_EVENT_NAME, "x")),
+                None,
+                "post / ",
+                form,
+                "_scxmleventname=x",
+            ),
+            // The content is the body.
+            (
+                "",
+                None,
+                Some("a & b = \u{e4}\n"),
+                "post / ",
+                text,
+                "a & b = \u{e4}\n",
+            ),
+            (
+                "my event",
+                None,
+                Some("{ \"k\" : 1 }"),
+                "post /?_scxmleventname=my+event ",
+                text,
+                "{ \"k\" : 1 }",
+            ),
+        ] {
+            let (uri, receiver) = start_server("200 OK");
+            let mut event = Event::new_simple(name);
+            event.content = content.map(|c| Data::String(c.to_string()));
+            event.param_values = param.map(|(name, value): (&str, &str)| {
+                vec![ParamPair::new_moved(
+                    name.to_string(),
+                    Data::String(value.to_string()),
+                )]
+            });
+
+            assert!(new_processor().send(&new_global_data(), uri.as_str(), event));
+
+            let (header, sent_body) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(header.starts_with(request_line), "{}", header);
+            assert!(
+                header.contains(&format!("content-type: {}", content_type)),
+                "{}",
+                header
+            );
+            assert_eq!(sent_body, body);
+        }
+    }
+
+    /// W3C B.2.9: Data has to be serialized to JSON.
+    #[test]
+    fn objects_are_sent_as_json() {
+        let array =
+            |items: Vec<Data>| Data::Array(items.into_iter().map(create_data_arc).collect());
+        let map = |items: Vec<(&str, Data)>| {
+            Data::Map(
+                items
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), create_data_arc(value)))
+                    .collect(),
+            )
+        };
+        for (data, expected) in [
+            (
+                map(vec![("k", Data::String("a".to_string()))]),
+                json!({"k": "a"}),
+            ),
+            (
+                map(vec![
+                    (
+                        "text \"1\"",
+                        Data::String("\u{e4} 'x' \"y\"\n\\".to_string()),
+                    ),
+                    (
+                        "list",
+                        array(vec![
+                            Data::Integer(1),
+                            map(vec![("b", Data::Boolean(true))]),
+                        ]),
+                    ),
+                    ("null", Data::Null()),
+                    ("undefined", Data::None()),
+                ]),
+                json!({"text \"1\"": "\u{e4} 'x' \"y\"\n\\", "list": [1, {"b": true}], "null": null}),
+            ),
+            // Same results as "JSON.stringify"
+            (
+                array(vec![
+                    Data::Double(1.0),
+                    Data::Double(-0.0),
+                    Data::Double(1.5),
+                    Data::Double(1e300),
+                    Data::Double(f64::NAN),
+                    Data::Double(f64::INFINITY),
+                    Data::None(),
+                    Data::Integer(i64::MAX),
+                ]),
+                json!([1, 0, 1.5, 1e300, null, null, null, i64::MAX]),
+            ),
+            (map(vec![]), json!({})),
+            (array(vec![]), json!([])),
+        ] {
+            let (uri, receiver) = start_server("200 OK");
+            let mut event = Event::new_simple("test");
+            event.content = Some(data.clone());
+            assert!(new_processor().send(&new_global_data(), uri.as_str(), event));
+            let (header, body) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                header.contains("content-type: application/json"),
+                "{}",
+                header
+            );
+            assert!(
+                header.starts_with("post /?_scxmleventname=test "),
+                "{}",
+                header
+            );
+            let sent: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+            assert_eq!(sent, Some(expected.clone()), "{}", body);
+
+            // As parameter
+            let (uri, receiver) = start_server("200 OK");
+            let mut event = Event::new_simple("");
+            event.param_values = Some(vec![ParamPair::new_moved("p".to_string(), data)]);
+            assert!(new_processor().send(&new_global_data(), uri.as_str(), event));
+            let (_, body) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let params: HashMap<String, String> = Form::parse_encoded(RawStr::new(&body)).unwrap();
+            let sent: Option<serde_json::Value> = serde_json::from_str(&params["p"]).ok();
+            assert_eq!(sent, Some(expected), "{}", body);
+        }
+    }
+
+    #[test]
+    fn received_messages_are_converted_to_events() {
+        let (state, receiver) = new_state_with_session();
+        let client = Client::untracked(create_server(Config::figment(), state)).unwrap();
+        let multipart = ContentType::parse_flexible("multipart/form-data; boundary=X").unwrap();
+        let multipart_body =
+            "--X\r\nContent-Disposition: form-data; name=\"_scxmleventname\"\r\n\r\n\
+             test\r\n--X\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\n1\r\n--X--\r\n";
+
+        for (query, content_type, body, name, content, params) in [
+            (
+                "",
+                Some(ContentType::Form),
+                "_scxmleventname=test&k=a+b&l=%C3%A4",
+                "test",
+                None,
+                vec![("k", "a b"), ("l", "\u{e4}")],
+            ),
+            (
+                "",
+                Some(multipart),
+                multipart_body,
+                "test",
+                None,
+                vec![("k", "1")],
+            ),
+            // W3C: Without name, the HTTP method is used.
+            (
+                "",
+                Some(ContentType::Form),
+                "k=1",
+                "HTTP.POST",
+                None,
+                vec![("k", "1")],
+            ),
+            ("", None, "", "HTTP.POST", None, vec![]),
+            // Sent by older versions
+            (
+                "",
+                Some(ContentType::Form),
+                "_scxmleventname=",
+                "HTTP.POST",
+                None,
+                vec![],
+            ),
+            (
+                "",
+                Some(ContentType::Form),
+                "_scxmleventname=test&_content=some+text",
+                "test",
+                Some("some text"),
+                vec![],
+            ),
+            // Other types are not modified.
+            (
+                "?_scxmleventname=my+event",
+                Some(ContentType::Plain),
+                "a+b & c = \u{e4}\n",
+                "my event",
+                Some("a+b & c = \u{e4}\n"),
+                vec![],
+            ),
+            (
+                "",
+                Some(ContentType::JSON),
+                "{ \"k\" : 1 }",
+                "HTTP.POST",
+                Some("{ \"k\" : 1 }"),
+                vec![],
+            ),
+        ] {
+            let mut request = client.post(format!("/scxml/1{}", query)).body(body);
+            if let Some(content_type) = content_type {
+                request = request.header(content_type);
+            }
+            assert_eq!(request.dispatch().status(), Status::Ok, "{}", body);
+            let event = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event.name, name, "{}", body);
+            assert_eq!(event.content_is_text, content.is_some(), "{}", body);
+            assert_eq!(
+                event.content.as_ref().map(|c| c.to_string()),
+                content.map(|c| c.to_string()),
+                "{}",
+                body
+            );
+            let params: Vec<(String, String)> = params
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(get_params(&event), params, "{}", body);
+        }
+
+        // W3C: If the message can't be formed into an event, an error code has to be returned.
+        let too_large = "x".repeat(100_000);
+        for (uri, body, status) in [
+            ("/scxml/2", "text", Status::BadRequest),
+            ("/scxml/1", too_large.as_str(), Status::PayloadTooLarge),
+        ] {
+            let request = client.post(uri).header(ContentType::Plain).body(body);
+            assert_eq!(request.dispatch().status(), status);
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// Two servers in parallel, the messages have to reach the matching one.
+    #[test]
+    fn server_uses_the_given_port() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Both listeners have to exist at the same time to get different ports.
+        let listeners = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let ports = listeners.map(|listener| listener.local_addr().unwrap().port());
+        let mut servers = ports.map(|port| {
+            let (state, receiver) = new_state_with_session();
+            let address = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+            let processor = runtime.block_on(BasicHTTPEventIOProcessor::new(
+                address,
+                "127.0.0.1",
+                port,
+                state,
+            ));
+            assert_eq!(
+                processor.get_location(1),
+                format!("http://127.0.0.1:{}/scxml/1", port)
+            );
+            (processor, receiver)
+        });
+        for (index, (processor, receiver)) in servers.iter_mut().enumerate() {
+            let content = format!("to server {}", index);
+            // The server is started in the background.
+            let start = Instant::now();
+            let mut sent = false;
+            while !sent && start.elapsed() < Duration::from_secs(10) {
+                let mut event = Event::new_simple("test");
+                event.content = Some(Data::String(content.clone()));
+                let target = processor.get_location(1);
+                sent = processor.send(&new_global_data(), target.as_str(), event);
+                if !sent {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            assert!(sent, "Server {} is not reachable", index);
+            let event = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event.name, "test");
+            assert_eq!(event.content.unwrap().to_string(), content);
+        }
+        for (processor, _) in &mut servers {
+            processor.shutdown();
+        }
+    }
+
+    /// The option has to be passed from the executor to the processor.
+    #[test]
+    fn send_stops_after_the_timeout() {
+        let mut executor = FsmExecutor::new_without_io_processor();
+        executor.add_processor(Box::new(new_processor()));
+        let options = HashMap::from([(HTTP_TIMEOUT_OPTION, "0.4".to_string())]);
+        executor.set_global_options_from_arguments(&options);
+        let processors = executor.state.lock().unwrap().processors.clone();
+        let processor = processors.last().unwrap();
+        let copy = processor.lock().unwrap().get_copy();
+
+        // Accepts the connection, but never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Windows needs 2 seconds to reject a connection.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let [silent_uri, closed_uri] =
+            [&silent, &closed].map(|l| format!("http://{}/", l.local_addr().unwrap()));
+        drop(closed);
+
+        for processor in [processor, &Arc::new(Mutex::new(copy))] {
+            for uri in [&silent_uri, &closed_uri] {
+                let global = new_global_data();
+                let start = Instant::now();
+                let event = Event::new_simple("test");
+                assert!(!processor.lock().unwrap().send(&global, uri, event));
+                let duration = start.elapsed();
+                assert!(duration < Duration::from_millis(1800), "{:?}", duration);
+                if *uri == silent_uri {
+                    assert!(duration >= Duration::from_millis(300), "{:?}", duration);
+                }
+                let mut guard = global.lock().unwrap();
+                assert_eq!(guard.internalQueue.dequeue().name, "error.communication");
+                assert!(guard.internalQueue.isEmpty());
+            }
+        }
+    }
+
+    /// Sessions share the processor, but only the sending session has to wait for a slow server.
+    #[test]
+    #[cfg(all(feature = "xml", feature = "RfsmExpressionModel"))]
+    fn slow_server_does_not_block_other_sessions() {
+        let mut processor = new_processor();
+        processor.timeout = Some(Duration::from_secs(3));
+        let mut executor = FsmExecutor::new_without_io_processor();
+        executor.add_processor(Box::new(processor));
+        let mut start_session = |uri: &str, delay: &str| {
+            let xml = format!(
+                "<scxml initial='s0' datamodel='rfsm-expression'><state id='s0'>
+                   <onentry><send event='e' type='basichttp' target='{}' {}/></onentry>
+                   <transition event='error.communication' target='end'/>
+                 </state><final id='end'/></scxml>",
+                uri, delay
+            );
+            let session = executor.execute_with_data_from_xml(
+                &xml,
+                ActionWrapper::new(),
+                &[],
+                None,
+                &String::new(),
+                FinishMode::DISPOSE,
+                #[cfg(feature = "Trace")]
+                TraceMode::NONE,
+            );
+            session.unwrap().thread.unwrap()
+        };
+
+        // Accepts the connections, but never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_uri = format!("http://{}/", silent.local_addr().unwrap());
+        let (sender, connected) = channel();
+        std::thread::spawn(move || {
+            for stream in silent.incoming() {
+                let _ = sender.send(stream);
+            }
+        });
+        let start = Instant::now();
+        let waiting_session = start_session(&silent_uri, "");
+        let connection1 = connected.recv_timeout(Duration::from_secs(10)).unwrap();
+        start_session(&silent_uri, "delay='1ms'");
+        let connection2 = connected.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (uri, receiver) = start_server("200 OK");
+        start_session(&uri, "");
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let duration = start.elapsed();
+        assert!(duration < Duration::from_millis(2500), "{:?}", duration);
+
+        // The sending session waits and gets the error.
+        waiting_session.join().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(2500));
+        drop((connection1, connection2));
+    }
+
+    #[test]
+    fn timeout_option_is_checked() {
+        let mut processor = new_processor();
+        for (value, expected) in [
+            ("5", Some(Duration::from_secs(5))),
+            (" 0.25 ", Some(Duration::from_millis(250))),
+            ("0", None),
+        ] {
+            assert_eq!(processor.set_option(HTTP_TIMEOUT_OPTION, value), Ok(()));
+            assert_eq!(processor.timeout, expected);
+        }
+        processor.timeout = Some(HTTP_DEFAULT_TIMEOUT);
+        for value in ["", "abc", "10s", "-1", "NaN", "inf", "1e30"] {
+            let result = processor.set_option(HTTP_TIMEOUT_OPTION, value);
+            assert!(result.is_err(), "{}", value);
+            assert_eq!(processor.timeout, Some(HTTP_DEFAULT_TIMEOUT));
+        }
+        // Options of others
+        assert_eq!(processor.set_option("trace", "all"), Ok(()));
+    }
+
+    #[test]
+    fn failed_send_raises_one_error() {
+        let mut processor = new_processor();
+        // Nobody listens at this port after the listener was dropped.
+        let closed = format!(
+            "http://{}/",
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        );
+        for (target, expected_error) in [
+            (start_server("200 OK").0, None),
+            (start_server("204 No Content").0, None),
+            (String::new(), Some("error.communication")),
+            (closed, Some("error.communication")),
+            (
+                start_server("400 Bad Request").0,
+                Some("error.communication"),
+            ),
+            (
+                start_server("500 Internal Server Error").0,
+                Some("error.communication"),
+            ),
+            // W3C: Illegal targets result in "error.execution".
+            ("no uri".to_string(), Some("error.execution")),
+            ("ftp://localhost/".to_string(), Some("error.execution")),
+        ] {
+            let global = new_global_data();
+            let mut event = Event::new_simple("test");
+            event.sendid = Some("id1".to_string());
+
+            let result = processor.send(&global, target.as_str(), event);
+
+            assert_eq!(result, expected_error.is_none(), "{}", target);
+            let mut guard = global.lock().unwrap();
+            if let Some(name) = expected_error {
+                assert!(!guard.internalQueue.isEmpty(), "No error for '{}'", target);
+                let error = guard.internalQueue.dequeue();
+                assert_eq!(error.name, name, "{}", target);
+                assert_eq!(error.sendid, Some("id1".to_string()), "{}", target);
+            }
+            assert!(guard.internalQueue.isEmpty(), "{}", target);
+        }
     }
 }

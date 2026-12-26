@@ -1,6 +1,6 @@
 //! Demonstration and Test application.
 //! Usage:
-//!    rfsm \<scxml-file\> \[-trace flag\]
+//!    rfsm \<scxml-file\> \[-trace flag\] \[-http:timeout seconds\]
 extern crate core;
 
 use std::io::{stdout, Write};
@@ -15,6 +15,8 @@ use rufsm::common::handle_trace;
 use rufsm::common::{debug, init_logging};
 #[cfg(feature = "ECMAScriptModel")]
 use rufsm::datamodel::ecma_script::ECMA_STRICT_ARGUMENT;
+#[cfg(feature = "BasicHttpEventIOProcessor")]
+use rufsm::event_io_processor::http_event_io_processor::HTTP_TIMEOUT_ARGUMENT;
 use rufsm::fsm::{Event, EventType};
 use rufsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "xml")]
@@ -55,6 +57,7 @@ fn input_loop(mut sender: Sender<Box<Event>>) {
                         invoke_id: None,
                         param_values: None,
                         content: None,
+                        content_is_text: false,
                     });
                     match sender.send(event) {
                         Ok(_r) => {
@@ -111,6 +114,8 @@ async fn main_internal() {
         &INCLUDE_PATH_ARGUMENT_OPTION,
         #[cfg(feature = "ECMAScriptModel")]
         &ECMA_STRICT_ARGUMENT,
+        #[cfg(feature = "BasicHttpEventIOProcessor")]
+        &HTTP_TIMEOUT_ARGUMENT,
     ]);
 
     #[cfg(feature = "Trace")]

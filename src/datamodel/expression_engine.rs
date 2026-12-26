@@ -811,6 +811,25 @@ mod tests {
         assert_eq!(rs, Ok(create_data_arc(Data::Null())));
     }
 
+    #[test]
+    fn received_text_is_not_executed() {
+        let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
+            #[cfg(feature = "Trace_Method")]
+            TraceMode::ALL,
+        ));
+        for text in ["1+1", "x ?= 1", "{\"k\":1}"] {
+            let mut event = Event::new_simple("x");
+            event.content = Some(Data::String(text.to_string()));
+            event.content_is_text = true;
+            ec.set_event(&event);
+
+            let mut guard = ec.global_data.lock().unwrap();
+            assert!(guard.internalQueue.isEmpty());
+            let rs = ExpressionParser::execute_str("_event.data", &mut guard);
+            assert_eq!(rs, Ok(create_data_arc(Data::String(text.to_string()))));
+        }
+    }
+
     /// Creates a datamodel with system variables and the event data
     /// `{'m': {'k': 1}, 'list': [1,2]}`.
     fn create_datamodel_with_event() -> RFsmExpressionDatamodel {

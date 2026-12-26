@@ -13,7 +13,7 @@ use crate::actions::ActionMap;
 #[cfg(feature = "Debug")]
 use crate::common::debug;
 use crate::common::{error, info};
-use crate::event_io_processor::EventIOProcessor;
+use crate::event_io_processor::{send_by_shared_processor, EventIOProcessor};
 use crate::expression_engine::lexer::{ExpressionLexer, Token};
 use crate::fsm::{
     vec_to_string, CommonContent, Event, ExecutableContentId, Fsm, GlobalData, InvokeId, ParamPair,
@@ -224,8 +224,7 @@ pub trait Datamodel {
     fn send(&mut self, ioc_processor: &str, target: &Data, event: Event) -> bool {
         let ioc = self.get_io_processor(ioc_processor);
         if let Some(ic) = ioc {
-            let mut icg = ic.lock().unwrap();
-            icg.send(self.global(), target.to_string().as_str(), event)
+            send_by_shared_processor(&ic, self.global(), target.to_string().as_str(), event)
         } else {
             false
         }

@@ -70,9 +70,11 @@ impl DatamodelFactory for ECMAScriptDatamodelFactory {
     }
 }
 
+/// Converts a value to a string. Incomplete characters (one half of a surrogate pair) don't exist in
+/// Rust strings and are replaced by U+FFFD.
 fn js_to_string(jv: &JsValue, ctx: &mut Context) -> String {
     match jv.to_string(ctx) {
-        Ok(s) => s.to_std_string().unwrap().clone(),
+        Ok(s) => s.to_std_string_lossy(),
         Err(_e) => jv.display().to_string(),
     }
 }
@@ -109,6 +111,12 @@ fn json_to_data(value: serde_json::Value) -> Data {
 /// Converts text to data if it is JSON.
 fn json_text_to_data(text: &str) -> Option<Data> {
     serde_json::from_str(text).ok().map(json_to_data)
+}
+
+/// W3C B.2.8.1: If the text can be interpreted as JSON, the matching ECMAScript object is created.
+/// Otherwise the result is a space-normalized string.
+fn event_text_to_data(text: &str) -> Data {
+    json_text_to_data(text).unwrap_or_else(|| Data::String(text_to_string(text)))
 }
 
 fn is_xml(text: &str) -> bool {
@@ -202,91 +210,89 @@ impl ECMAScriptDatamodel {
 
     /// Converts a value. Functions have no matching type and are converted to Data::None.
     pub fn js_to_data_value(value: &JsValue, ctx: &mut Context) -> Result<Data, String> {
-        Self::js_to_data_value_internal(value, ctx, &mut Vec::new())
+        match Self::js_to_data_value_internal(value, ctx, &mut Vec::new()) {
+            Ok(data) => Ok(data.unwrap_or(Data::None())),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
+    /// Returns None for an object that contains itself, it can't be converted.\
+    /// Returns an error if the script throws one while a value is read, for example by a getter.\
     /// "parents" contains all objects that are currently converted, needed to detect cycles.
     fn js_to_data_value_internal(
         value: &JsValue,
         ctx: &mut Context,
         parents: &mut Vec<JsObject>,
-    ) -> Result<Data, String> {
+    ) -> JsResult<Option<Data>> {
         #[cfg(feature = "Debug")]
         debug!("js2d {:?} -> {:?}", value, value.get_type());
-        match value.get_type() {
-            Type::Undefined => Ok(Data::None()),
-            Type::Null => Ok(Data::Null()),
-            Type::Boolean => Ok(Data::Boolean(value.as_boolean().unwrap())),
-            Type::Number => Ok(Data::Double(value.as_number().unwrap())),
-            Type::Symbol | Type::String => Ok(Data::String(js_to_string(value, ctx))),
+        let data = match value.get_type() {
+            Type::Undefined => Data::None(),
+            Type::Null => Data::Null(),
+            Type::Boolean => Data::Boolean(value.as_boolean().unwrap()),
+            Type::Number => Data::Double(value.as_number().unwrap()),
+            Type::Symbol | Type::String => Data::String(js_to_string(value, ctx)),
             Type::BigInt => match value.to_big_int64(ctx) {
-                Ok(val) => Ok(Data::Integer(val)),
+                Ok(val) => Data::Integer(val),
                 Err(err) => {
                     error!("Can't converted '{:?}' to Data::Integer: {}", value, err);
-                    Ok(Data::None())
+                    Data::None()
                 }
             },
-            Type::Object => match value.to_object(ctx) {
-                Ok(obj) if obj.is_callable() => Ok(Data::None()),
-                Ok(obj) if parents.iter().any(|parent| JsObject::equals(parent, &obj)) => {
-                    Err("Can't convert an object that contains itself to Data".to_string())
+            Type::Object => match value.to_object(ctx)? {
+                obj if obj.is_callable() => Data::None(),
+                obj if parents.iter().any(|parent| JsObject::equals(parent, &obj)) => {
+                    warn!("Can't convert an object that contains itself to Data");
+                    return Ok(None);
                 }
-                Ok(obj) => {
+                obj => {
                     parents.push(obj.clone());
                     let result = if obj.is_array() {
-                        let ar = JsArray::from_object(obj.clone()).unwrap();
-                        let len = ar.length(ctx).unwrap() as usize;
+                        let ar = JsArray::from_object(obj.clone())?;
+                        let len = ar.length(ctx)? as usize;
                         #[cfg(feature = "Debug")]
                         debug!("js2d array #{} >>", len);
                         let mut dv = Vec::with_capacity(len);
                         for i in 0..len {
-                            let v = ar.get(i, ctx).unwrap();
+                            let v = ar.get(i, ctx)?;
                             // Keep the index of the other elements if one can't be converted.
-                            let av = Self::js_to_data_value_internal(&v, ctx, parents)
-                                .unwrap_or_else(|err| {
-                                    warn!("{}", err);
-                                    Data::Null()
-                                });
+                            let av = Self::js_to_data_value_internal(&v, ctx, parents)?
+                                .unwrap_or(Data::Null());
                             dv.push(create_data_arc(av));
                         }
                         #[cfg(feature = "Debug")]
                         debug!("<< js2d array #{}", dv.len());
-                        Ok(Data::Array(dv))
+                        Data::Array(dv)
                     } else {
-                        let keys = obj.own_property_keys(ctx).unwrap();
+                        let keys = obj.own_property_keys(ctx)?;
                         #[cfg(feature = "Debug")]
                         debug!("js2d object #{} >>", keys.len());
                         let mut dvm = HashMap::with_capacity(keys.len());
                         for key in &keys {
                             let name = match key {
-                                PropertyKey::String(ref name) => name.to_std_string().unwrap(),
+                                PropertyKey::String(ref name) => name.to_std_string_lossy(),
                                 PropertyKey::Symbol(ref name) => {
-                                    name.fn_name().to_std_string().unwrap()
+                                    name.fn_name().to_std_string_lossy()
                                 }
                                 PropertyKey::Index(idx) => idx.get().to_string(),
                             };
                             #[cfg(feature = "Debug")]
                             debug!("key '{}'", key);
-                            let js = obj.get(key.clone(), ctx).unwrap();
-                            match Self::js_to_data_value_internal(&js, ctx, parents) {
-                                Err(err) => {
-                                    warn!("{}", err)
-                                }
-                                Ok(dt) => {
-                                    dvm.insert(name, create_data_arc(dt));
-                                }
+                            let js = obj.get(key.clone(), ctx)?;
+                            if let Some(dt) = Self::js_to_data_value_internal(&js, ctx, parents)? {
+                                dvm.insert(name, create_data_arc(dt));
                             }
                         }
                         #[cfg(feature = "Debug")]
                         debug!("<< js2d object #{}", dvm.len());
-                        Ok(Data::Map(dvm))
+                        Data::Map(dvm)
                     };
                     parents.pop();
                     result
                 }
-                Err(err) => Err(format!("Can't converted '{:?}' to Data: {}", value, err)),
             },
-        }
+        };
+        Ok(Some(data))
     }
 
     pub fn set_option(&mut self, name: &str, _value: &str) {
@@ -470,14 +476,13 @@ impl ECMAScriptDatamodel {
 
             if let Some(obj) = arguments.as_object() {
                 if obj.is_array() {
-                    let ar = JsArray::from_object(obj.clone()).unwrap();
-                    let len = ar.length(ctx).unwrap() as usize;
+                    let ar = JsArray::from_object(obj.clone())?;
+                    let len = ar.length(ctx)? as usize;
                     arg_list.reserve(len);
                     for i in 0..len {
-                        let v = ar.get(i, ctx).unwrap();
-                        if let Ok(av) = Self::js_to_data_value(&v, ctx) {
-                            arg_list.push(av)
-                        }
+                        let v = ar.get(i, ctx)?;
+                        let av = Self::js_to_data_value_internal(&v, ctx, &mut Vec::new())?;
+                        arg_list.push(av.unwrap_or(Data::None()));
                     }
                 } else {
                     error!("Arguments must be specified as Array: {:?}", obj);
@@ -509,7 +514,10 @@ impl ECMAScriptDatamodel {
 
         if let Ok(name) = state.to_string(context) {
             let fsm = context.get_data::<FsmJSWrapper>().unwrap();
-            let loc = fsm.state_name_to_id.get(&name.to_std_string().unwrap());
+            let loc = name
+                .to_std_string()
+                .ok()
+                .and_then(|name| fsm.state_name_to_id.get(&name));
             match loc {
                 None => {}
                 Some(state_id) => {
@@ -718,6 +726,9 @@ impl Datamodel for ECMAScriptDatamodel {
         let data_value = match &event.param_values {
             None => match &event.content {
                 None => JsValue::Undefined,
+                Some(Data::String(text)) if event.content_is_text => {
+                    self.data_value_to_js(&event_text_to_data(text))
+                }
                 Some(c) => self.data_value_to_js(c),
             },
             Some(pv) => {
@@ -811,7 +822,7 @@ impl Datamodel for ECMAScriptDatamodel {
     }
 
     fn get_by_location(self: &mut ECMAScriptDatamodel, location: &str) -> Result<DataArc, String> {
-        match self.execute(&str_to_source(location)) {
+        match self.execute_expression(&str_to_source(location)) {
             Err(msg) => {
                 self.internal_error_execution();
                 Err(msg)
@@ -824,7 +835,12 @@ impl Datamodel for ECMAScriptDatamodel {
 
     fn execute(&mut self, script: &Data) -> Result<DataArc, String> {
         let result = self.eval(script);
-        self.handle_result(script, result)
+        let executed = result.is_ok();
+        match self.handle_result(script, result) {
+            // The script itself was successful, only the result is not readable.
+            Err(_) if executed => Ok(create_data_arc(Data::Null())),
+            result => result,
+        }
     }
 
     fn execute_expression(&mut self, expression: &Data) -> Result<DataArc, String> {
@@ -832,16 +848,14 @@ impl Datamodel for ECMAScriptDatamodel {
         self.handle_result(expression, result)
     }
 
-    /// W3C B.2.8.1: If the content can be interpreted as JSON, the matching ECMAScript object is
-    /// created. Otherwise the content is a space-normalized string.\
+    /// Static content is converted by [event_text_to_data].\
     /// The result of an expression is already a value and not converted.
     fn evaluate_event_content(&mut self, content: &Option<CommonContent>) -> Option<DataArc> {
         let value = self.evaluate_content(content)?;
         if content.as_ref().is_some_and(|c| c.content_expr.is_none()) {
             let mut guard = value.lock().unwrap();
             if let Data::String(text) = guard.deref() {
-                let converted =
-                    json_text_to_data(text).unwrap_or_else(|| Data::String(text_to_string(text)));
+                let converted = event_text_to_data(text);
                 *guard = converted;
             }
         }
@@ -938,11 +952,64 @@ mod tests {
     use crate::datamodel::{
         create_data_arc, create_global_data_arc, str_to_source, Data, Datamodel,
     };
-    use crate::fsm::{Fsm, GlobalData};
+    use crate::fsm::{Event, Fsm, GlobalData};
     use crate::scxml_reader;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
+
+    /// W3C B.2.8.1: JSON is converted to objects, other text to a space-normalized string.
+    #[test]
+    fn received_text_is_converted() {
+        let mut ec = ECMAScriptDatamodel::new(create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        ));
+        for (text, is_text, condition) in [
+            (
+                "{ \"k\" : {\"l\": [1, \"a\"]} }",
+                true,
+                "_event.data.k.l[1] === 'a'",
+            ),
+            (
+                "[1,2]",
+                true,
+                "Array.isArray(_event.data) && _event.data.length === 2",
+            ),
+            ("1", true, "_event.data === 1"),
+            ("\"a  b\"", true, "_event.data === 'a  b'"),
+            ("null", true, "_event.data === null"),
+            (" a\n text ", true, "_event.data === 'a text'"),
+            ("<a>  </a>", true, "_event.data === '<a>  </a>'"),
+            // Received text is never executed.
+            ("1+1", true, "_event.data === '1+1'"),
+            ("{'k':1}", true, "_event.data === \"{'k':1}\""),
+            (
+                "x='x'",
+                true,
+                "_event.data === \"x='x'\" && typeof x === 'undefined'",
+            ),
+            (
+                "');x='x';('",
+                true,
+                "_event.data === \"');x='x';('\" && typeof x === 'undefined'",
+            ),
+            // Results of expressions are not converted.
+            ("{ \"k\" : 1 }", false, "_event.data === '{ \"k\" : 1 }'"),
+        ] {
+            let mut event = Event::new_simple("test");
+            event.content = Some(Data::String(text.to_string()));
+            event.content_is_text = is_text;
+            // The marker has to be kept if the event is forwarded.
+            ec.set_event(&event.get_copy());
+            assert_eq!(
+                ec.execute_condition(&str_to_source(condition)),
+                Ok(true),
+                "{}",
+                text
+            );
+        }
+    }
 
     #[test]
     fn in_function() {
@@ -1407,6 +1474,63 @@ mod tests {
         ] {
             let result = datamodel.execute(&str_to_source(script)).unwrap();
             assert_eq!(result.lock().unwrap().to_string(), expected, "{}", script);
+        }
+    }
+
+    /// JavaScript strings can contain one half of a surrogate pair, Rust strings can't.
+    #[test]
+    fn incomplete_characters_are_replaced() {
+        let mut datamodel = new_datamodel();
+        for (expression, expected) in [
+            ("'\u{1F600} text'", "\u{1F600} text"),
+            ("'\u{1F600} text'.charAt(0)", "\u{FFFD}"),
+            ("'a \u{1F600}'.substring(0, 3)", "a \u{FFFD}"),
+            ("['\u{1F600}'.charAt(1)]", "[\u{FFFD}]"),
+            ("({['\u{1F600}'.charAt(0)]: 1})", "{'\u{FFFD}':1}"),
+        ] {
+            let result = datamodel.execute_expression(&str_to_source(expression));
+            assert_eq!(result.unwrap().lock().unwrap().to_string(), expected);
+        }
+        assert_passes(
+            "<data id='t' expr='\"\u{1F600}\".charAt(0)'/>",
+            "<onentry>
+               <log expr='t'/>
+               <script>log(t)</script>
+               <if cond='In(t)'><raise event='fail'/></if>
+               <send event='e'><param name='p' expr='t'/></send>
+             </onentry>
+             <transition event='e' cond='_event.data.p === \"\u{FFFD}\"' target='pass'/>",
+        );
+    }
+
+    /// Values that throw an error if they are read.
+    #[test]
+    fn unreadable_values_raise_an_error() {
+        let data = "<data id='a' expr='[1]'/><data id='o' expr='{k:1}'/><data id='n'/>";
+        let init = "<script>
+              var getter = {enumerable: true, get: function() { throw new Error('failed'); }};
+              n = [{o: Object.defineProperty(o, 'k', getter)}];
+              Object.defineProperty(a, 0, getter);
+            </script>";
+        for value in ["a", "o", "n"] {
+            for content in [
+                format!("<log expr='{}'/>", value),
+                format!("<send event='x'><param name='p' expr='{}'/></send>", value),
+                format!("<send event='x' namelist='{}'/>", value),
+                format!("<send event='x'><content expr='{}'/></send>", value),
+            ] {
+                // The script is executed without error, even if the result is not readable.
+                assert_passes(
+                    data,
+                    &format!(
+                        "<onentry>{}<script>{}</script><raise event='e'/></onentry>
+                         <transition event='e' target='s1'/>
+                         </state><state id='s1'><onentry>{}</onentry>
+                         <transition event='error.execution' target='pass'/>",
+                        init, value, content
+                    ),
+                );
+            }
         }
     }
 

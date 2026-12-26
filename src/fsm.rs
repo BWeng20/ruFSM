@@ -67,6 +67,10 @@ macro_rules! get_global_s {
 
 /// Platform specific event to cancel the current session.
 pub const EVENT_CANCEL_SESSION: &str = "error.platform.cancel";
+
+/// Platform specific signal to a session that waits for an external event, see [GlobalData::wake_up].\
+/// Not visible for the document.
+pub const EVENT_WAKE_UP: &str = "error.platform.wakeup";
 pub const EVENT_DONE_INVOKE_PREFIX: &str = "done.invoke.";
 
 pub static PLATFORM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -772,6 +776,11 @@ pub struct Event {
 
     /// Content from \<content\> element.
     pub content: Option<Data>,
+
+    /// True if "content" is text that was received from an external source, for example by HTTP.\
+    /// The interpretation depends on the datamodel, for example it can be JSON. As the source is
+    /// possibly not trustworthy, the text must never be evaluated as script or expression.
+    pub content_is_text: bool,
 }
 
 impl Display for Event {
@@ -789,6 +798,7 @@ impl Event {
             origin: None,
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: None,
             origin_type: None,
         }
@@ -802,6 +812,7 @@ impl Event {
             origin: None,
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: None,
             origin_type: None,
         }
@@ -821,6 +832,7 @@ impl Event {
             origin: None,
             param_values: data_params,
             content: data_content,
+            content_is_text: false,
             invoke_id: None,
             origin_type: None,
         }
@@ -835,6 +847,7 @@ impl Event {
             origin: None,
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: None,
             origin_type: None,
         }
@@ -848,6 +861,7 @@ impl Event {
             origin: None,
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: None,
             origin_type: None,
         }
@@ -862,6 +876,7 @@ impl Event {
             origin: event.origin.clone(),
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: event.invoke_id.clone(),
             origin_type: event.origin_type.clone(),
         }
@@ -876,6 +891,7 @@ impl Event {
             origin: None,
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: invoke_id.clone(),
             origin_type: None,
         }
@@ -890,6 +906,7 @@ impl Event {
             origin: event.origin.clone(),
             param_values: None,
             content: None,
+            content_is_text: false,
             invoke_id: event.invoke_id.clone(),
             origin_type: event.origin_type.clone(),
         }
@@ -900,6 +917,7 @@ impl Event {
             invoke_id: self.invoke_id.clone(),
             param_values: self.param_values.clone(),
             content: self.content.clone(),
+            content_is_text: self.content_is_text,
             name: self.name.clone(),
             etype: self.etype,
             sendid: self.sendid.clone(),
@@ -1136,6 +1154,16 @@ impl GlobalData {
         #[cfg(feature = "Trace_Event")]
         self.tracer.event_internal_sent(self.session_id, &event);
         self.internalQueue.enqueue(event);
+    }
+
+    /// Ensures that the session handles the events in the internal queue.\
+    /// Has to be called if possibly some internal events were added outside the thread of the
+    /// session, e.g. by a timer, as the session normally waits for external events only.
+    pub fn wake_up(&mut self) {
+        if !self.internalQueue.isEmpty() {
+            self.externalQueue
+                .enqueue(Box::new(Event::new_simple(EVENT_WAKE_UP)));
+        }
     }
 }
 
@@ -1721,6 +1749,10 @@ impl Fsm {
                 }
                 #[cfg(feature = "Trace_Method")]
                 self.trace_exit_method(datamodel, "externalQueue.dequeue", &[]);
+                if externalEvent.name.eq(EVENT_WAKE_UP) {
+                    // Check the internal queue again.
+                    continue;
+                }
                 #[cfg(feature = "Trace_Event")]
                 self.trace_event_external_received(datamodel, &externalEvent);
                 if self.isCancelEvent(&externalEvent) {
@@ -4395,6 +4427,7 @@ mod tests {
                             invoke_id: None,
                             param_values: None,
                             content: None,
+                            content_is_text: false,
                         },
                     );
                     test_send(
@@ -4408,6 +4441,7 @@ mod tests {
                             invoke_id: None,
                             param_values: None,
                             content: None,
+                            content_is_text: false,
                         },
                     );
                 },

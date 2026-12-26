@@ -13,6 +13,7 @@ use crate::datamodel::{str_to_source, Data, Datamodel, ToAny, SCXML_EVENT_PROCES
 use crate::event_io_processor::scxml_event_io_processor::{
     SCXML_EVENT_PROCESSOR_SHORT_TYPE, SCXML_TARGET_INTERNAL,
 };
+use crate::event_io_processor::send_by_shared_processor;
 use crate::expression_engine::lexer::ExpressionLexer;
 use crate::fsm::{
     vec_to_string, CommonContent, Event, EventType, ExecutableContentId, Fsm, ParamPair, Parameter,
@@ -667,6 +668,7 @@ impl ExecutableContent for SendParameters {
                 Some(data_vec.clone())
             },
             content,
+            content_is_text: false,
         };
 
         if delay_ms > 0 {
@@ -679,9 +681,9 @@ impl ExecutableContent for SendParameters {
                 if let Some(sid) = &send_id_clone {
                     global_clone.lock().unwrap().delayed_send.remove(sid);
                 }
-                iop.lock()
-                    .unwrap()
-                    .send(&global_clone, target_str.as_str(), event.clone());
+                send_by_shared_processor(&iop, &global_clone, target_str.as_str(), event.clone());
+                // If this failed, the processor added an error to the internal queue.
+                global_clone.lock().unwrap().wake_up();
             });
             if let Some(g) = tg {
                 if let Some(sid) = &send_id {
@@ -975,6 +977,51 @@ mod tests {
                 "<invoke type='scxml'><content>No SCXML</content></invoke>",
             ] {
                 check("", invoke, "error.communication", "true", "aborted");
+            }
+        }
+
+        /// The error of a delayed send has to be handled immediately, even if the session waits for
+        /// an external event. No other event must be visible.
+        #[test]
+        fn failing_delayed_send_raises_one_error() {
+            for datamodel in DATAMODELS {
+                for (target, error) in [
+                    ("#_scxml_4711000", "error.communication"),
+                    ("#_parent", "error.communication"),
+                    ("#_unknownInvoke", "error.communication"),
+                    ("illegal", "error.execution"),
+                ] {
+                    let xml = format!(
+                        r##"<scxml initial="s0" datamodel="{datamodel}">
+  <state id="s0">
+    <onentry><send event="x" id="sid" target="{target}" delay="20ms"/></onentry>
+    <transition event="{error}" cond="_event.sendid == 'sid'" target="s1"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <state id="s1">
+    <onentry><send event="end" delay="50ms"/></onentry>
+    <transition event="end" target="pass"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                    );
+                    assert!(
+                        run_test_manual(
+                            target,
+                            &HashMap::new(),
+                            scxml_reader::parse_from_xml(xml).unwrap(),
+                            &Vec::new(),
+                            #[cfg(feature = "Trace")]
+                            TraceMode::STATES,
+                            3000,
+                            &vec!["pass".to_string()],
+                        ),
+                        "{}: {}",
+                        datamodel,
+                        target
+                    );
+                }
             }
         }
 

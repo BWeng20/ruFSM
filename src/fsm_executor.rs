@@ -129,7 +129,9 @@ impl FsmExecutor {
             let w = Box::new(
                 BasicHTTPEventIOProcessor::new(
                     IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-                    "localhost",
+                    // Not "localhost", as clients possibly try IPv6 first. On Windows this delays each
+                    // message by about 2 seconds.
+                    "127.0.0.1",
                     5555,
                     e.state.clone(),
                 )
@@ -149,14 +151,27 @@ impl FsmExecutor {
         self.set_include_paths(&include_path_from_arguments(named_arguments));
     }
 
+    /// Sets the options for datamodels and Event I/O Processors. Ignores all other arguments.\
+    /// Panics if the value of an option is illegal.
     pub fn set_global_options_from_arguments(&mut self, named_arguments: &HashMap<&str, String>) {
-        let mut guard = self.state.lock().unwrap();
-        // Currently only Datamodel options are relevant. Ignore all other stuff.
-        for (name, value) in named_arguments {
-            if let Some(datamodel_option) = name.strip_prefix(DATAMODEL_OPTION_PREFIX) {
-                guard
-                    .datamodel_options
-                    .insert(datamodel_option.to_string(), value.clone());
+        let processors = {
+            let mut guard = self.state.lock().unwrap();
+            for (name, value) in named_arguments {
+                if let Some(datamodel_option) = name.strip_prefix(DATAMODEL_OPTION_PREFIX) {
+                    guard
+                        .datamodel_options
+                        .insert(datamodel_option.to_string(), value.clone());
+                }
+            }
+            guard.processors.clone()
+        };
+        // The state must not be locked while a processor is locked.
+        for processor in &processors {
+            for (name, value) in named_arguments {
+                let result = processor.lock().unwrap().set_option(name, value);
+                if let Err(message) = result {
+                    panic!("{}", message);
+                }
             }
         }
     }
