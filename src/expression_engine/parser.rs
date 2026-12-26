@@ -10,7 +10,8 @@ use crate::datamodel::{Data, GlobalDataLock};
 use crate::expression_engine::expressions::{
     get_expression_as, Expression, ExpressionArray, ExpressionAssign, ExpressionAssignUndefined,
     ExpressionConstant, ExpressionIndex, ExpressionMap, ExpressionMemberAccess, ExpressionMethod,
-    ExpressionNot, ExpressionOperator, ExpressionResult, ExpressionSequence, ExpressionVariable,
+    ExpressionNegate, ExpressionNot, ExpressionOperator, ExpressionResult, ExpressionSequence,
+    ExpressionVariable,
 };
 use crate::expression_engine::lexer::{ExpressionLexer, NumericToken, Operator, Token};
 #[cfg(feature = "Debug")]
@@ -23,6 +24,28 @@ pub struct ExpressionParser {}
 enum ExpressionParserItem {
     SToken(Token),
     SExpression(Box<dyn Expression>),
+}
+
+impl ExpressionParserItem {
+    /// Checks if the item is a value, in contrast to operators and separators.
+    fn is_operand(&self) -> bool {
+        matches!(
+            self,
+            ExpressionParserItem::SExpression(_)
+                | ExpressionParserItem::SToken(Token::Identifier(_))
+        )
+    }
+
+    /// Converts an operand to an expression. Remaining identifiers are variables.
+    fn into_expression(self) -> Result<Box<dyn Expression>, String> {
+        match self {
+            ExpressionParserItem::SExpression(expression) => Ok(expression),
+            ExpressionParserItem::SToken(Token::Identifier(name)) => {
+                Ok(Box::new(ExpressionVariable::new(name.as_str())))
+            }
+            ExpressionParserItem::SToken(token) => Err(format!("Unexpected '{}'", token)),
+        }
+    }
 }
 
 impl Display for ExpressionParserItem {
@@ -44,11 +67,13 @@ impl ExpressionParser {
         let mut r = Vec::new();
         let mut stop_c;
         loop {
-            let (_stop_key, key_expression_option) =
+            let (stop_key, key_expression_option) =
                 Self::parse_sub_expression(lexer, &[':', stop])?;
             match key_expression_option {
                 None => {
-                    if r.is_empty() {
+                    if stop_key == '\0' {
+                        return Err(format!("Missing '{}'", stop));
+                    } else if r.is_empty() && stop_key == stop {
                         // Special case: empty member list
                         break;
                     } else {
@@ -56,6 +81,9 @@ impl ExpressionParser {
                     }
                 }
                 Some(key_expression) => {
+                    if stop_key != ':' {
+                        return Err("Missing ':' in member list".to_string());
+                    }
                     let (stop_val, value_expression_option) =
                         Self::parse_sub_expression(lexer, &[',', stop])?;
                     stop_c = stop_val;
@@ -89,7 +117,9 @@ impl ExpressionParser {
             let (stopc, expression) = Self::parse_sub_expression(lexer, &[',', stop])?;
             match expression {
                 None => {
-                    if r.is_empty() {
+                    if stopc == '\0' {
+                        return Err(format!("Missing '{}'", stop));
+                    } else if r.is_empty() && stopc == stop {
                         // Special case: empty argument list
                         break;
                     } else {
@@ -108,6 +138,15 @@ impl ExpressionParser {
             }
         }
         Ok(r)
+    }
+
+    /// Parse the content of round brackets, the opening bracket is already consumed.
+    fn parse_group(lexer: &mut ExpressionLexer) -> Result<Box<dyn Expression>, String> {
+        match Self::parse_sub_expression(lexer, &[')'])? {
+            (')', Some(expression)) => Ok(expression),
+            (')', None) => Err("Missing expression inside '()'".to_string()),
+            _ => Err("Missing ')'".to_string()),
+        }
     }
 
     /// Parse an expression, returning a re-usable expression.
@@ -152,7 +191,8 @@ impl ExpressionParser {
         let mut stack: Vec<ExpressionParserItem> = Vec::new();
         let mut stop = '\0';
         loop {
-            let t = lexer.next_token_with_stop(stops);
+            let after_operand = stack.last().is_some_and(|item| item.is_operand());
+            let t = lexer.next_token_in_context(stops, after_operand);
             match &t {
                 Token::EOE => {
                     break;
@@ -183,6 +223,11 @@ impl ExpressionParser {
                 Token::Identifier(_) => {
                     stack.push(ExpressionParserItem::SToken(t));
                 }
+                Token::Operator(Operator::Minus) if !after_operand => {
+                    stack.push(ExpressionParserItem::SToken(Token::Operator(
+                        Operator::Negate,
+                    )));
+                }
                 Token::Operator(_) => {
                     stack.push(ExpressionParserItem::SToken(t));
                 }
@@ -191,13 +236,9 @@ impl ExpressionParser {
                         let si = stack.pop();
                         match si {
                             None => {
-                                let (_, se) = Self::parse_sub_expression(lexer, &[')'])?;
-                                match se {
-                                    None => {}
-                                    Some(sev) => {
-                                        stack.push(ExpressionParserItem::SExpression(sev));
-                                    }
-                                }
+                                stack.push(ExpressionParserItem::SExpression(Self::parse_group(
+                                    lexer,
+                                )?));
                             }
                             Some(si) => match si {
                                 ExpressionParserItem::SToken(token) => match token {
@@ -216,13 +257,9 @@ impl ExpressionParser {
                                     }
                                     Token::Operator(_) => {
                                         stack.push(ExpressionParserItem::SToken(token));
-                                        let (_, se) = Self::parse_sub_expression(lexer, &[')'])?;
-                                        match se {
-                                            None => {}
-                                            Some(sev) => {
-                                                stack.push(ExpressionParserItem::SExpression(sev));
-                                            }
-                                        }
+                                        stack.push(ExpressionParserItem::SExpression(
+                                            Self::parse_group(lexer)?,
+                                        ));
                                     }
                                     Token::Error(_) => {}
                                     Token::EOE => {}
@@ -235,6 +272,8 @@ impl ExpressionParser {
                         }
                     }
                     '[' => {
+                        // In "a.b[0]" the index belongs to "a.b", not to "b".
+                        Self::fold_trailing_member_access(&mut stack)?;
                         let si = stack.pop();
                         let new_stack_item: Box<dyn Expression> = match si {
                             None => {
@@ -308,7 +347,11 @@ impl ExpressionParser {
                         stop = *sep;
                         break;
                     } else if *sep == '.' {
+                        // Resolve "a.b" in "a.b.c", so that at most one '.' is pending.
+                        Self::fold_trailing_member_access(&mut stack)?;
                         stack.push(ExpressionParserItem::SToken(Token::Separator('.')));
+                    } else {
+                        return Result::Err(format!("Unexpected '{}'", sep));
                     }
                 }
                 Token::ExpressionSeparator() => {
@@ -337,6 +380,48 @@ impl ExpressionParser {
         } else {
             Ok((stop, Some(Box::new(ExpressionSequence::new(expressions)))))
         }
+    }
+
+    /// Creates the expression for "left.right".
+    /// The right side has to be a field name or a method.
+    fn create_member_access(
+        left: Box<dyn Expression>,
+        right: Box<dyn Expression>,
+    ) -> Result<Box<dyn Expression>, String> {
+        if let Some(variable) = get_expression_as::<ExpressionVariable>(right.deref()) {
+            Ok(Box::new(ExpressionMemberAccess::new(
+                left,
+                variable.name.clone(),
+            )))
+        } else if let Some(method) = get_expression_as::<ExpressionMethod>(right.deref()) {
+            let mut method_copy = method.get_copy();
+            method_copy.arguments.insert(0, left);
+            Ok(method_copy)
+        } else {
+            Err("No Field/Method on right side of '.'".to_string())
+        }
+    }
+
+    /// If the stack ends with "left.right", both are replaced by the matching expression.
+    fn fold_trailing_member_access(stack: &mut Vec<ExpressionParserItem>) -> Result<(), String> {
+        if let [.., left, ExpressionParserItem::SToken(Token::Separator('.')), right] =
+            stack.as_slice()
+        {
+            if left.is_operand() && right.is_operand() {
+                let mut items = stack.split_off(stack.len() - 3).into_iter();
+                if let (Some(left), Some(_), Some(right)) =
+                    (items.next(), items.next(), items.next())
+                {
+                    stack.push(ExpressionParserItem::SExpression(
+                        Self::create_member_access(
+                            left.into_expression()?,
+                            right.into_expression()?,
+                        )?,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes both neighbours of the item at the index, then call the function with the
@@ -400,11 +485,10 @@ impl ExpressionParser {
                     Token::Operator(operator) => {
                         let prio = match operator {
                             Operator::Not => 3u8,
-                            Operator::And => 5,
+                            Operator::Negate => 3,
                             Operator::Multiply => 5,
                             Operator::Divide => 5,
                             Operator::Modulus => 5,
-                            Operator::Or => 6,
                             Operator::Plus => 6,
                             Operator::Minus => 6,
                             Operator::Less => 9,
@@ -413,10 +497,21 @@ impl ExpressionParser {
                             Operator::GreaterEqual => 9,
                             Operator::Equal => 10,
                             Operator::NotEqual => 10,
+                            Operator::And => 14,
+                            Operator::Or => 15,
                             Operator::Assign => 16,
                             Operator::AssignUndefined => 16,
                         };
-                        if prio <= best_idx_prio {
+                        // Unary operators and assignments are grouped from right to left,
+                        // all others from left to right: "10 - 3 - 2" is "(10 - 3) - 2".
+                        let right_to_left = matches!(
+                            operator,
+                            Operator::Not
+                                | Operator::Negate
+                                | Operator::Assign
+                                | Operator::AssignUndefined
+                        );
+                        if prio < best_idx_prio || (right_to_left && prio == best_idx_prio) {
                             best_idx = si;
                             best_idx_prio = prio;
                         }
@@ -488,16 +583,19 @@ impl ExpressionParser {
                             return Self::stack_to_expression(stack);
                         }
                     }
-                    Operator::Not => {
+                    Operator::Not | Operator::Negate => {
                         if (best_idx + 1) < stack.len() {
                             stack.remove(best_idx);
                             let right = stack.remove(best_idx);
                             if let ExpressionParserItem::SExpression(re) = right {
+                                let expression: Box<dyn Expression> = if op == Operator::Not {
+                                    Box::new(ExpressionNot::new(re))
+                                } else {
+                                    Box::new(ExpressionNegate::new(re))
+                                };
                                 stack.insert(
                                     best_idx,
-                                    ExpressionParserItem::SExpression(Box::new(
-                                        ExpressionNot::new(re),
-                                    )),
+                                    ExpressionParserItem::SExpression(expression),
                                 );
                                 return Self::stack_to_expression(stack);
                             }
@@ -508,30 +606,7 @@ impl ExpressionParser {
             } else if let ExpressionParserItem::SToken(Token::Separator(sep_char)) = *si {
                 if best_idx > 0
                     && (best_idx + 1) < stack.len()
-                    && Self::fold_stack_at(
-                        stack,
-                        best_idx,
-                        |le: Box<dyn Expression>,
-                         re: Box<dyn Expression>|
-                         -> Result<Box<dyn Expression>, String> {
-                            if let Some(variable) =
-                                get_expression_as::<ExpressionVariable>(re.deref())
-                            {
-                                return Ok(Box::new(ExpressionMemberAccess::new(
-                                    le,
-                                    variable.name.clone(),
-                                )));
-                            }
-                            if let Some(method) = get_expression_as::<ExpressionMethod>(re.deref())
-                            {
-                                let mut method_copy = method.get_copy();
-                                method_copy.arguments.insert(0, le);
-                                Ok(method_copy)
-                            } else {
-                                Err("No Field/Method on right side of '.'".to_string())
-                            }
-                        },
-                    )
+                    && Self::fold_stack_at(stack, best_idx, Self::create_member_access)
                 {
                     return Self::stack_to_expression(stack);
                 } else {
@@ -561,6 +636,7 @@ mod tests {
         get_expression_as, ExpressionIndex, ExpressionResult,
     };
     use crate::expression_engine::parser::ExpressionParser;
+    #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
 
     #[test]
@@ -731,5 +807,112 @@ mod tests {
         let r = ExpressionParser::parse("[1,2,3,4][1]".to_string()).unwrap();
         println!("Parsed: {:?}", r);
         assert!(get_expression_as::<ExpressionIndex>(r.deref()).is_some());
+    }
+
+    /// Executes the statements in the same context and checks the result of the last one.
+    fn assert_result(statements: &[&str], expected: Data) {
+        let global_data = create_global_data_arc(
+            #[cfg(feature = "Trace_Method")]
+            TraceMode::ALL,
+        );
+        let mut guard = global_data.lock().unwrap();
+        let mut result = Err("No statement".to_string());
+        for statement in statements {
+            result = ExpressionParser::execute_str(statement, &mut guard);
+        }
+        assert_eq!(result, Ok(create_data_arc(expected)), "{:?}", statements);
+    }
+
+    #[test]
+    fn operators_are_grouped_from_left_to_right() {
+        assert_result(&["10 - 3 - 2"], Data::Integer(5));
+        assert_result(&["10 - 3 + 2"], Data::Integer(9));
+        assert_result(&["100 / 10 / 2"], Data::Double(5f64));
+        assert_result(&["20 / 2 * 5"], Data::Double(50f64));
+        assert_result(&["2 + 3 * 4 - 5"], Data::Integer(9));
+        assert_result(&["10 - (3 - 2)"], Data::Integer(9));
+        // Assignments are grouped from right to left.
+        assert_result(
+            &["a ?= 0", "b ?= 0", "a = b = 3", "a + b"],
+            Data::Integer(6),
+        );
+    }
+
+    #[test]
+    fn logical_operators_bind_weaker_than_comparisons() {
+        let init = ["x ?= 1", "y ?= 2"];
+        for (expression, expected) in [
+            ("x == 1 & y == 2", true),
+            ("x == 1 & y == 3", false),
+            ("x == 1 | y == 3", true),
+            ("x == 2 | y == 3", false),
+            ("x < 5 & y < 5", true),
+            ("x + 1 == 2 & y * 2 == 4", true),
+            // '&' binds stronger than '|'
+            ("true | false & false", true),
+            ("false & false | true", true),
+            ("(true | false) & false", false),
+            ("!false & x == 1", true),
+        ] {
+            assert_result(&[init[0], init[1], expression], Data::Boolean(expected));
+        }
+    }
+
+    #[test]
+    fn minus_works_without_spaces() {
+        assert_result(&["10-3"], Data::Integer(7));
+        assert_result(&["10-3-2"], Data::Integer(5));
+        assert_result(&["10 -3"], Data::Integer(7));
+        assert_result(&["10--3"], Data::Integer(13));
+        assert_result(&["10-0"], Data::Integer(10));
+        assert_result(&["10-2*3"], Data::Integer(4));
+        assert_result(&["x ?= 5", "x-1"], Data::Integer(4));
+        assert_result(&["x ?= [5]", "x[0]-1"], Data::Integer(4));
+        assert_result(&["(1+2)-1.5"], Data::Double(1.5));
+        assert_result(&["e1 ?= 2", "5 -e1"], Data::Integer(3));
+    }
+
+    #[test]
+    fn minus_works_as_sign() {
+        assert_result(&["-5"], Data::Integer(-5));
+        assert_result(&["2*-3"], Data::Integer(-6));
+        assert_result(&["[1,-2][1]"], Data::Integer(-2));
+        assert_result(&["x ?= 5", "-x"], Data::Integer(-5));
+        assert_result(&["x ?= 5", "2 * -x + 1"], Data::Integer(-9));
+        assert_result(&["x ?= 5", "- -x"], Data::Integer(5));
+        assert_result(&["x ?= {'a':1.5}", "-x.a"], Data::Double(-1.5));
+        assert_result(&["x ?= 5", "-(x + 1)"], Data::Integer(-6));
+        assert_result(&["-9223372036854775808"], Data::Integer(i64::MIN));
+    }
+
+    #[test]
+    fn members_can_have_any_name() {
+        assert_result(&["m ?= {'enabled':1}", "m.enabled"], Data::Integer(1));
+        assert_result(&["m ?= {'E1':{'e':2}}", "m.E1.e"], Data::Integer(2));
+    }
+
+    #[test]
+    fn index_works_on_members() {
+        let init = "m ?= {'a':[1,{'b':[2,3]}]}";
+        assert_result(&[init, "m.a[0]"], Data::Integer(1));
+        assert_result(&[init, "m.a[1].b[1]"], Data::Integer(3));
+        assert_result(&[init, "m['a'][1]['b'][0]"], Data::Integer(2));
+        assert_result(&[init, "10 + m.a[1].b[1] * 2"], Data::Integer(16));
+        assert_result(&[init, "m.a[0] = 7", "m.a[0]"], Data::Integer(7));
+    }
+
+    #[test]
+    fn incomplete_expressions_are_rejected() {
+        for expression in [
+            "(1 + 2", "()", "1 + ()", "abs(", "abs(1", "[", "[1", "[1,", "[,1]", "[1,]", "{",
+            "{'a'", "{'a'}", "{'a':", "{'a':1", "{'a':1,", "{:1}", "1,", ",1", "1)", "1]", "1 2",
+            "a =", "1 <", "1 >", "!", "-", "a.", ".a", "a.[0]", "a..b", "1::2",
+        ] {
+            let r = ExpressionParser::parse(expression.to_string());
+            assert!(r.is_err(), "'{}' was parsed as {:?}", expression, r);
+        }
+        // Empty lists and maps are still possible.
+        assert_result(&["[]"], Data::Array(Vec::new()));
+        assert_result(&["{}"], Data::Map(HashMap::new()));
     }
 }

@@ -465,8 +465,8 @@ mod tests {
         buffer: Vec<u8>,
     }
 
-    fn setup() -> TestEnvironment {
-        let fsm = scxml_reader::parse_from_xml(FSM_SRC.to_string()).unwrap();
+    fn setup_from(xml: &str) -> TestEnvironment {
+        let fsm = scxml_reader::parse_from_xml(xml.to_string()).unwrap();
         let mut writer: FsmWriter<Vec<u8>> =
             FsmWriter::new(Box::new(DefaultProtocolWriter::new(Vec::new())));
         writer.write(&fsm);
@@ -477,6 +477,33 @@ mod tests {
         TestEnvironment {
             fsm,
             buffer: buffer.clone(),
+        }
+    }
+
+    fn setup() -> TestEnvironment {
+        setup_from(FSM_SRC)
+    }
+
+    /// The datamodel needs to distinguish text and expressions.
+    #[test]
+    fn shall_keep_type_of_data() {
+        let env = setup_from(
+            "<scxml><datamodel><data id='t'>a text</data><data id='e' expr='1'/></datamodel>
+               <final id='f'/></scxml>",
+        );
+        let r = Box::new(DefaultProtocolReader::new(&env.buffer[..]));
+        let fsm = FsmReader::new(r).read().unwrap();
+        for fsm in [&env.fsm, &fsm] {
+            let data = &fsm.get_state_by_id(fsm.pseudo_root).data;
+            for (id, text, is_text) in [("t", "a text", true), ("e", "1", false)] {
+                match &*data[id].lock().unwrap() {
+                    Data::Source(source) => {
+                        assert_eq!(source.as_str(), text);
+                        assert_eq!(source.is_text, is_text);
+                    }
+                    other => panic!("Unexpected data {:?}", other),
+                }
+            }
         }
     }
 

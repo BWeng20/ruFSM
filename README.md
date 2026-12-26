@@ -21,7 +21,7 @@ The main functional feature switches of the project:
 
 | Name                      | Description                                                                                                     | Related Crates        | Impact on Size<br/>of Release Build [^1] |
 |---------------------------|-----------------------------------------------------------------------------------------------------------------|------------------------|-------------------------------------------|
-| ECMAScriptModel           | Adds an ECMAScript datamodel implementation.                                                                    | boa_engine             | + ~ 10.25 MiB                              |
+| ECMAScriptModel           | Adds an ECMAScript datamodel implementation.                                                                    | boa_engine, serde_json | + ~ 10.25 MiB                              |
 | xml                       | Enables reading SCXML (XML) files.                                                                              | quick-xml, ureq, url   | + ~ 2.07 MiB                               |
 | RfsmExpressionModel       | Adds a datamodel implementation based on the internal Expression Engine.                                        |                        | + ~ 0.09 MiB                               |
 | serializer                | Support for reading/writing FSMs in a binary property format – as an alternative to XML.                        |                        | + ~ 0.1 MiB                                |

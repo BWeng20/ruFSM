@@ -119,7 +119,7 @@ impl<W: Write> ProtocolWriter<W> for DefaultProtocolWriter<W> {
                 self.write_str(s.as_str());
             }
             Data::Source(s) => {
-                self.write_u8(8);
+                self.write_u8(if s.is_text { 10 } else { 8 });
                 self.write_str(s.source.as_str());
                 self.write_usize(s.source_id);
             }

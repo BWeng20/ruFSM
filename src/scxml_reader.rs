@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, mem, str, string::String};
 
+use quick_xml::escape::unescape;
 use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -368,6 +369,9 @@ impl ReaderState {
         #[cfg(feature = "Debug_Reader")]
 
         debug!("<<< {:?}", self.file);
+        if self.fsm.pseudo_root == 0 {
+            return Err(format!("Missing <{}> element", TAG_SCXML));
+        }
         Ok("ok")
     }
 
@@ -517,7 +521,8 @@ impl ReaderState {
                     self.current_executable_content = 0;
                 }
             };
-            Ok(if self.fsm.executableContent.len() > (ec_id as usize) {
+            // Ids start with 1, so the id of the last block is equal to the number of blocks.
+            Ok(if self.fsm.executableContent.len() >= (ec_id as usize) {
                 ec_id
             } else {
                 0
@@ -820,6 +825,8 @@ impl ReaderState {
         // but must not have both. Furthermore, if either attribute is present, the element must not have any children.
         // Thus 'src', 'expr' and children are mutually exclusive in the <data> element.
 
+        // Only "expr" is an expression. The interpretation of text depends on the datamodel.
+        let mut is_text = true;
         let data_value = if let Some(src_value) = src {
             if !(expr.is_none() && content.is_empty()) {
                 return Err(format!(
@@ -852,13 +859,19 @@ impl ReaderState {
                     TAG_DATA, ATTR_SRC, ATTR_EXPR
                 ));
             }
+            is_text = false;
             expr_value.clone()
-        } else if !content.is_empty() {
-            content
         } else {
-            "".to_string()
+            content
         };
-        let src = self.create_source(data_value.as_str());
+        let src = if is_text {
+            Data::Source(SourceCode::new_text(
+                data_value,
+                SOURCE_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+            ))
+        } else {
+            self.create_source_moved(data_value)
+        };
         self.get_current_state()?
             .data
             .insert(id.to_string(), create_data_arc(src));
@@ -1447,6 +1460,8 @@ impl ReaderState {
     }
 
     /// Reads the content until an end-tag is encountered.
+    /// Reads the content of an element.\
+    /// Text is decoded. Content that contains elements is returned as unmodified XML.
     fn read_content(&mut self, tag: &str, reader: &mut XReader) -> R<String> {
         let start = BytesStart::new(tag.to_string());
         let end = start.to_end().into_owned();
@@ -1454,9 +1469,11 @@ impl ReaderState {
         let mut buf = Vec::new();
         let content = match reader.read_to_end_into(end.name(), &mut buf) {
             Ok(span) => {
-                let r = self.content[(span.start as usize)..(span.end as usize)]
-                    .trim()
-                    .to_string();
+                let raw = self.content[(span.start as usize)..(span.end as usize)].trim();
+                let r = match decode_text(raw) {
+                    Some(text) => text.trim().to_string(),
+                    None => raw.to_string(),
+                };
                 #[cfg(feature = "Debug_Reader")]
                 debug!("{} content {} - {}: {}", tag, span.start, span.end, r);
                 r
@@ -2003,6 +2020,48 @@ fn decode_attributes(reader: &XReader, attr: &mut Attributes) -> R<AttributeMap>
     .collect()
 }
 
+/// Decodes XML text: references are replaced, CDATA sections are unwrapped and comments removed.\
+/// Returns None if the content contains elements or is not well-formed.
+fn decode_text(raw: &str) -> Option<String> {
+    let mut reader = Reader::from_str(raw);
+    let mut text = String::with_capacity(raw.len());
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(t)) => decode_references(str::from_utf8(&t).ok()?, &mut text),
+            Ok(Event::CData(t)) => text.push_str(str::from_utf8(&t).ok()?),
+            Ok(Event::Comment(_)) => {}
+            Ok(Event::Eof) => return Some(text),
+            _ => return None,
+        }
+    }
+}
+
+/// Replaces character and predefined entity references, e.g. "&lt;".\
+/// In well-formed XML each other "&" is illegal. As scripts often contain "&&", these are accepted
+/// and not modified.
+fn decode_references(raw: &str, text: &mut String) {
+    let mut rest = raw;
+    while let Some(start) = rest.find('&') {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let decoded = rest
+            .find(';')
+            .and_then(|end| Some((unescape(&rest[..=end]).ok()?, end + 1)));
+        let length = match decoded {
+            Some((value, length)) => {
+                text.push_str(&value);
+                length
+            }
+            None => {
+                text.push('&');
+                1
+            }
+        };
+        rest = &rest[length..];
+    }
+    text.push_str(rest);
+}
+
 /// Read and parse the FSM from an XML file
 pub fn parse_from_xml_file(file: &Path, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
@@ -2068,7 +2127,132 @@ pub fn parse_from_xml_with_includes(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use crate::common::debug;
+    use crate::test::run_test_manual;
+    #[cfg(feature = "Trace")]
+    use crate::tracer::TraceMode;
+
+    /// The document has to reach state "pass".
+    fn assert_passes(xml: String) {
+        let fsm = crate::scxml_reader::parse_from_xml(xml.clone()).unwrap();
+        assert!(
+            run_test_manual(
+                "scxml_reader",
+                &HashMap::new(),
+                fsm,
+                &Vec::new(),
+                #[cfg(feature = "Trace")]
+                TraceMode::NONE,
+                5000,
+                &vec!["pass".to_string()],
+            ),
+            "{}",
+            xml
+        );
+    }
+
+    /// Runs the content in "onentry" with all available datamodels. After that, "condition" has to
+    /// be true for event "e".
+    fn assert_text(content: &str, condition: &str) {
+        for datamodel in [
+            #[cfg(feature = "RfsmExpressionModel")]
+            "rfsm-expression",
+            #[cfg(feature = "ECMAScriptModel")]
+            "ecmascript",
+        ] {
+            assert_passes(format!(
+                r#"<scxml datamodel="{}">
+                  <datamodel>
+                    <data id="v" expr="1"/><data id="d">'a &lt; b'</data>
+                    <data id="c"><![CDATA['a < b &lt;']]></data>
+                  </datamodel>
+                  <state id="s0"><onentry>{}<raise event="e"/></onentry>
+                    <transition event="e" cond="{}" target="pass"/>
+                    <transition event="*" target="fail"/>
+                  </state>
+                  <final id="pass"/><final id="fail"/></scxml>"#,
+                datamodel, content, condition
+            ));
+        }
+    }
+
+    #[test]
+    fn text_of_elements_is_decoded() {
+        assert_text("", "d == 'a &lt; b'");
+        assert_text("", "c == 'a &lt; b &amp;lt;'");
+        for (text, value) in [
+            ("v = 'a &lt; b'", "a &lt; b"),
+            ("v = &quot;&#97; &gt; &#x62; &apos;&quot;", "a > b '"),
+            ("<![CDATA[v = 'a < b']]>", "a &lt; b"),
+            // References inside CDATA are normal text
+            ("<![CDATA[v = 'a &lt; b']]>", "a &amp;lt; b"),
+            // Decoded only once
+            ("v = 'a &amp;lt; b'", "a &amp;lt; b"),
+            ("\n v = <![CDATA['<a>']]> <!-- comment --> \n", "&lt;a>"),
+        ] {
+            assert_text(
+                &format!("<script>{}</script>", text),
+                &format!("v == &quot;{}&quot;", value),
+            );
+        }
+        assert_text(
+            "<assign location='v'>a &lt; &quot;b&quot;</assign>",
+            "v == 'a &lt; &quot;b&quot;'",
+        );
+        for (text, value) in [
+            ("a &lt; b &amp; c", "a &lt; b &amp; c"),
+            ("<![CDATA[a < b]]>", "a &lt; b"),
+            // Content with elements is XML and has to be unchanged.
+            ("<a>x &amp; y</a>", "&lt;a>x &amp;amp; y&lt;/a>"),
+        ] {
+            assert_text(
+                &format!(
+                    "<send event='e' target='#_internal'><content>{}</content></send>",
+                    text
+                ),
+                &format!("_event.data == '{}'", value),
+            );
+        }
+    }
+
+    #[test]
+    fn invoked_content_can_be_escaped() {
+        for content in [
+            "<scxml><final id='f'/></scxml>",
+            "<!-- comment --><scxml><final id='f'/></scxml>",
+            "<![CDATA[<scxml><final id='f'/></scxml>]]>",
+            "&lt;scxml>&lt;final id='f'/>&lt;/scxml>",
+        ] {
+            assert_passes(format!(
+                "<scxml><state id='s0'><invoke type='scxml'><content>{}</content></invoke>
+                   <transition event='done.invoke' target='pass'/>
+                   <transition event='*' target='fail'/></state>
+                 <final id='pass'/><final id='fail'/></scxml>",
+                content
+            ));
+        }
+    }
+
+    /// A single "&" is illegal in XML, but was always accepted.
+    #[test]
+    #[cfg(feature = "ECMAScriptModel")]
+    fn unescaped_ampersands_are_accepted() {
+        for script in [
+            "if (v && 2) v = 5;",
+            "if (v && v &lt; 2) v = 5;",
+            "if (v & 1) v = 5; var u = '&nope; &;'",
+        ] {
+            assert_passes(format!(
+                "<scxml datamodel='ecmascript'><datamodel><data id='v' expr='1'/></datamodel>
+                   <state id='s0'><onentry><script>{}</script></onentry>
+                     <transition cond='v === 5' target='pass'/><transition target='fail'/></state>
+                 <final id='pass'/><final id='fail'/></scxml>",
+                script
+            ));
+        }
+    }
 
     #[test]
     fn initial_attribute_should_fail() {
@@ -2104,16 +2288,49 @@ mod tests {
             for tid in s.transitions.iterator() {
                 let tr = fsm.transitions.get(tid).unwrap();
                 debug!(" Transition #{} content {}", tr.id, tr.content);
-                if (tr.content as usize) < fsm.executableContent.len() {
-                    debug!(
-                        " -> {:?}",
-                        fsm.executableContent.get(tr.content as usize).unwrap()
-                    );
-                    b = true;
+                if tr.content != 0 {
+                    // Ids start with 1.
+                    let content = &fsm.executableContent[(tr.content - 1) as usize];
+                    debug!(" -> {:?}", content);
+                    b = !content.is_empty();
                 }
             }
         }
         assert!(b);
+    }
+
+    #[test]
+    fn missing_scxml_element_should_fail() {
+        for content in ["", "No SCXML", "<!-- comment -->"] {
+            let r = crate::scxml_reader::parse_from_xml(content.to_string());
+            assert!(r.is_err(), "'{}' was accepted", content);
+        }
+    }
+
+    #[test]
+    fn content_of_last_block_is_not_lost() {
+        let fsm = crate::scxml_reader::parse_from_xml(
+            "<scxml initial='A'><state id='A'>\
+    <onentry><raise event='x'/></onentry>\
+    <onexit><raise event='y'/></onexit>\
+    <transition event='x' target='A'><raise event='z'/></transition></state></scxml>"
+                .to_string(),
+        )
+        .unwrap();
+
+        let content_len = |id: u32| {
+            assert_ne!(id, 0, "Content was dropped");
+            fsm.executableContent[(id - 1) as usize].len()
+        };
+
+        let state = fsm.states.iter().find(|s| s.name == "A").unwrap();
+        assert_eq!(state.onentry.len(), 1);
+        assert_eq!(content_len(state.onentry[0]), 1);
+        assert_eq!(state.onexit.len(), 1);
+        assert_eq!(content_len(state.onexit[0]), 1);
+
+        let transition_id = state.transitions.iterator().next().unwrap();
+        assert_eq!(content_len(fsm.transitions[transition_id].content), 1);
     }
 
     #[test]

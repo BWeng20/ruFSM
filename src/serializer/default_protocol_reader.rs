@@ -168,6 +168,11 @@ impl<R: Read> DefaultProtocolReader<R> {
                 Data::Source(SourceCode::new(k.as_str(), id))
             }
             9 => Data::None(),
+            10 => {
+                let text = self.read_string();
+                let id = self.read_usize();
+                Data::Source(SourceCode::new_text(text, id))
+            }
 
             _ => {
                 self.error(

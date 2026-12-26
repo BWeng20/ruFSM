@@ -9,7 +9,7 @@ use crate::common::debug;
 use crate::common::error;
 use crate::datamodel::{GlobalDataArc, GlobalDataLock, SCXML_EVENT_PROCESSOR};
 use crate::event_io_processor::{EventIOProcessor, ExternalQueueContainer};
-use crate::fsm::{Event, EventType, SessionId};
+use crate::fsm::{Event, EventType, SessionId, EVENT_CANCEL_SESSION};
 
 /// SCXML Processors specific target:\
 /// If the target is the special term '#_internal', the Processor must add the event to the internal event queue of the sending session.
@@ -76,6 +76,12 @@ impl ScxmlEventIOProcessor {
                 match executor.send_to_session(session_id, event.clone()) {
                     Ok(_) => {
                         // TODO
+                        true
+                    }
+                    Err(_) if event.name == EVENT_CANCEL_SESSION => {
+                        // The session finished before it could be cancelled, that's no error.
+                        #[cfg(feature = "Debug")]
+                        debug!("Session #{} is already finished", session_id);
                         true
                     }
                     Err(error) => {
@@ -145,10 +151,14 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                 global_lock.enqueue_internal(event);
                 true
             }
-            SCXML_TARGET_PARENT => {
-                let sid = global_lock.parent_session_id.unwrap();
-                self.send_to_session(&mut global_lock, sid, event)
-            }
+            SCXML_TARGET_PARENT => match global_lock.parent_session_id {
+                Some(sid) => self.send_to_session(&mut global_lock, sid, event),
+                None => {
+                    error!("Send target '{}': Session has no parent.", target);
+                    global_lock.enqueue_internal(Event::error_communication(&event));
+                    false
+                }
+            },
             _ => {
                 // W3C: If the sending SCXML session specifies a session that does not exist or is inaccessible,
                 //      the SCXML Processor must place the error "error.communication" on the internal event queue of the sending session.
@@ -211,5 +221,39 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
         #[cfg(feature = "Debug")]
         debug!("Scxml Event IO Processor shutdown...");
         self.sessions.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datamodel::create_global_data_arc;
+    use crate::fsm_executor::FsmExecutor;
+    #[cfg(feature = "Trace")]
+    use crate::tracer::TraceMode;
+
+    #[test]
+    fn unknown_session_is_reported_except_for_cancel() {
+        let global = create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        );
+        let executor = FsmExecutor::new_without_io_processor();
+        assert!(executor
+            .send_to_session(4711000, Event::new_simple("x"))
+            .is_err());
+        global.lock().unwrap().executor = Some(Box::new(executor));
+
+        let mut processor = ScxmlEventIOProcessor::new();
+        let target = processor.get_location(4711000);
+
+        // An invoked session can finish at any time, so it's legal to cancel a finished session.
+        assert!(processor.send(&global, &target, Event::new_simple(EVENT_CANCEL_SESSION)));
+        assert!(global.lock().unwrap().internalQueue.isEmpty());
+
+        assert!(!processor.send(&global, &target, Event::new_simple("x")));
+        let mut guard = global.lock().unwrap();
+        assert_eq!(guard.internalQueue.dequeue().name, "error.communication");
+        assert!(guard.internalQueue.isEmpty());
     }
 }

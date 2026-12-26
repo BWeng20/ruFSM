@@ -14,7 +14,7 @@ To select this model in SCXML use `datamodel="rfsm-expression"`.
 ```
   <expression-list>  ::= <expression> {";" <expression>}
   <expression>       ::= <sub-expression> [<operator> <expression>]
-  <sub-expression>   ::= {"!"}<data>{ "." <method> | "." <identifier> | <index-expression> }
+  <sub-expression>   ::= {"!" | "-"}( <data> | "(" <expression> ")" ){ "." <method> | "." <identifier> | <index-expression> }
   <data>             ::= <method> | <identifier> | <constant>
   <method>           ::= <identifier> "(" <arguments> ")"
   <index-expression> ::= "[" <sub-expression> "]"
@@ -35,7 +35,7 @@ To select this model in SCXML use `datamodel="rfsm-expression"`.
   <character>        ::= As specified in JSON: unicode character. '"', "'", '\' and control characters escaped. 
   <arguments>        ::= [ <sub-expression>{"," <sub-expression>} ]
   <identifier>       ::= <letter>{<letter>|<digit>}
-  <operator>         ::= "?=" | "=" | "==" | ">=" | "<=" | "*" | "%" | "+" | "-" | ":" | "/" | "&" | "|"
+  <operator>         ::= "?=" | "=" | "==" | "!=" | ">=" | "<=" | ">" | "<" | "*" | "%" | "+" | "-" | ":" | "/" | "&" | "|"
   <letter>           ::= "A" .. "Z" | "a" .. "z" | "_"  
 ```
 
@@ -60,12 +60,39 @@ The available operators and their meaning
 | `?=`                 | Initialisation | The left side is created and initialized with the result of the right side. Left side specifies a writable variable. |                                                 |
 | `==`                 | Equal          | Results to `true` if the left side is equal to the right side.                                                       |
 | `!=`                 | Not Equal      | Results to `true` if the left side is _not_ equal to the right side.                                                 |
-| `>=`, `<=`, `>`, `<` | Comparison     | Results to `true` if left and right satisfies the condition.                                                         |
-| `/`, `:`             | Division       | Works only on numeric types. Returns a Data::Double.                                                                 |
+| `>=`, `<=`, `>`, `<` | Comparison     | Results to `true` if left and right satisfies the condition. Works only on two numeric or two string types.          |
+| `/`, `:`             | Division       | Works only on numeric types. Returns a Data::Double. Division by 0 is an error.                                      |
 | `*`                  | Multiplication | Works only on numeric types. Returns a Data::Double if at least one operant is Double, otherwise Data::Integer.      |
 | `+`                  | Aggregation    | Computes the sum for Data::Integer or Data::Double and the aggregation for Data::Map and Data::Array.                |
 | `-`                  | Minus          | Computes the difference of left and right. Works only on numeric types.                                              |
-| `%`                  | Modulus        | Computes the remainder of dividing left by right. Works only on numeric types.                                       |
+| `%`                  | Modulus        | Computes the remainder of dividing left by right. Works only on numeric types. Modulus by 0 is an error.             |
+| `&`                  | And            | Results to `true` if both sides are `true`. Works only on boolean types. See note below.                             |
+| `\|`                 | Or             | Results to `true` if at least one side is `true`. Works only on boolean types. See note below.                       |
+| `!` (prefix)         | Not            | Negates the boolean expression on the right side.                                                                    |
+| `-` (prefix)         | Sign           | Negates the numeric expression on the right side.                                                                    |
+
+The right side of `&` and `|` is only evaluated if the left side doesn't already define the result. So it's safe to write
+`isDefined(a) & a == 1`. Assignments, methods and errors on a skipped right side have no effect.
+
+The precedence of the operators, starting with the strongest binding. Use brackets to force a different order.
+
+| Operators                 | Grouping      |
+|---------------------------|---------------|
+| `.`, `[]`, `()`           | left to right |
+| `!`, `-` (as prefix)      | right to left |
+| `*`, `/`, `:`, `%`        | left to right |
+| `+`, `-`                  | left to right |
+| `<`, `<=`, `>`, `>=`      | left to right |
+| `==`, `!=`                | left to right |
+| `&`                       | left to right |
+| `\|`                      | left to right |
+| `=`, `?=`                 | right to left |
+
+The following expression will return _true_:
+
+```
+    10 - 3 - 2 == 5 & 1 + 2 * 3 == 7
+```
 
 As mentioned above, the "+" operator aggregates arrays and maps.
 
@@ -103,10 +130,21 @@ to create and initialize a variable.<br/>
   myVar ?= [1,2,3,4]
 ```
 
-SCXML aldo requires that system variables are read-only. To support this, the Datamodel has a "readonly" flag in each
+SCXML also requires that system variables are read-only. To support this, the Datamodel has a "readonly" flag in each
 data-element.
-Assignments to a read-only marked data will fail. <br/>
+Assignments with `=` or `?=` to a read-only marked data or to one of its members will fail. New members can't be added.
+<br/>
 There is currently no way to set this flag from the expression language.
+
+Assignments always copy the complete content, including all elements of arrays and maps. A modification of the copy has no
+influence on the original and vice versa. The following expression will return _1_:
+
+```
+  a ?= {'value':1}; b ?= a; b.value = 2; a.value
+```
+
+The same applies to all other places where a value is stored: &lt;data&gt;, the item of &lt;foreach&gt; and the values
+of &lt;param&gt;, &lt;content&gt; and _namelist_.
 
 #### Conditional (ternary) operator
 
@@ -123,6 +161,12 @@ Example:
 ```
 
 Will return "_is not One_" if "_A_" is not 1.
+
+#### Expression lists
+
+The result of an expression list is the result of the last expression. The execution stops at the first expression
+that fails and the complete list results in this error. According to SCXML, the event _"error.execution"_ is placed in the
+internal event queue if an expression fails.
 
 ### Custom Actions
 
@@ -149,7 +193,7 @@ There are several pre-defined Actions:
 | abs       | One argument of type <ul><li>Data::Double</li><li>Data::Integer</li></ul>                                                                                                                          | Same as input | Computes the absolute value.                                                                        |
 | length    | One argument of type <ul><li>Data::String - number of characters</li><li>Data::Array - number of items</li><li>Data::Map - number of entries</li><li>Data::Source - number of characters</li></ul> | Data::Integer | Get the length of the argument.                                                                     |
 | isDefined | One argument of any kind.                                                                                                                                                                          | Data::Boolean | Technical, this checks if the argument is not `Data::Error` or `Data::None`.                        |
-| indexOf   | Two arguments of type Data::String.                                                                                                                                                                | Data::Integer | Get the index of the second string inside the first one. Returns -1, if the string was not found.   |
+| indexOf   | Two arguments of type Data::String.                                                                                                                                                                | Data::Integer | Get the character index of the second string in the first one. -1, if the string was not found.     |
 | toString  | One argument of any type except Data::Error                                                                                                                                                        | Data::String  | Calculates the textual representation of the argument.                                              |
 | In        | One argument of type Data::String.                                                                                                                                                                 | Data::Boolean | Implements SCXML "In" function. Returns _true_, if the given state is in the current configuration. |
 

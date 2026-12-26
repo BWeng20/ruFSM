@@ -155,9 +155,10 @@ pub fn start_fsm_with_data_and_finish_mode(
     {
         let mut gc = global_data.lock().unwrap();
         gc.actions = actions;
-        let executor_state_lock = executor.state.lock();
-        let guard = executor_state_lock.unwrap();
-        for p in &guard.processors {
+        // Never lock a processor while the executor state is locked: Processors need the state to
+        // send events, so this would result in a deadlock.
+        let processors = executor.state.lock().unwrap().processors.clone();
+        for p in &processors {
             let pg = p.lock().unwrap();
             for t in pg.get_types() {
                 gc.io_processors.insert(t.to_string(), p.clone());
@@ -1064,7 +1065,7 @@ pub struct GlobalData {
     pub historyValue: HashTable<StateId, OrderedSet<StateId>>,
     pub running: bool,
 
-    internalQueue: Queue<Event>,
+    pub(crate) internalQueue: Queue<Event>,
 
     pub externalQueue: BlockingQueue<Box<Event>>,
 
@@ -1094,12 +1095,16 @@ pub struct GlobalData {
 
 impl Default for GlobalData {
     fn default() -> Self {
-        GlobalData::new(TraceMode::STATES)
+        GlobalData::new(
+            #[cfg(feature = "Trace")]
+            TraceMode::STATES,
+        )
     }
 }
 
 impl GlobalData {
     pub fn new(#[cfg(feature = "Trace")] trace: TraceMode) -> GlobalData {
+        #[allow(unused_mut)]
         let mut g = GlobalData {
             source: None,
             executor: None,
@@ -1489,6 +1494,7 @@ impl Fsm {
     /// TODO
     /// * check if all state/transition references are correct (all states have a document-id)
     /// * check if all special scxml conditions are satisfied.
+    #[allow(unused_variables)]
     fn valid(&self, datamodel: &mut dyn Datamodel) -> bool {
         for state in &self.states {
             if state.doc_id == 0 {
@@ -1505,7 +1511,7 @@ impl Fsm {
 
     /// #Actual implementation:
     /// Throws a panic
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, unused_variables)]
     fn failWithError(&self, datamodel: &mut dyn Datamodel) {
         #[cfg(feature = "Trace")]
         self.trace(datamodel, "FSM has failed");
@@ -1872,7 +1878,7 @@ impl Fsm {
     /// done.invoke.\<id\> to be placed in the external event queue of that session, where \<id\> is
     /// the id generated in that session when the \<invoke\> was executed.
     #[allow(non_snake_case)]
-    fn returnDoneEvent(&mut self, _done_data: &Option<DoneData>, datamodel: &mut dyn Datamodel) {
+    fn returnDoneEvent(&mut self, done_data: &Option<DoneData>, datamodel: &mut dyn Datamodel) {
         let caller_invoke_id;
         let parent_session_id;
         {
@@ -1890,12 +1896,16 @@ impl Fsm {
                         panic!("Internal Error: Caller-Invoke-Id not available but Parent-Session-Id is set.");
                     }
                     Some(invoke_id) => {
-                        // TODO: Evaluate done_data, EventType::external ?
+                        let (param_values, content) = match done_data {
+                            None => (None, None),
+                            Some(done_data) => done_data.evaluate(datamodel),
+                        };
+                        // TODO: EventType::external ?
                         let mut event = Event::new(
                             EVENT_DONE_INVOKE_PREFIX,
                             &invoke_id,
-                            None,
-                            None,
+                            param_values,
+                            content,
                             EventType::external,
                         );
                         event.invoke_id = Some(invoke_id);
@@ -2434,21 +2444,9 @@ impl Fsm {
                     get_global!(datamodel).running = false;
                 } else {
                     let parentS = self.get_state_by_id(parent);
-                    let mut name_values = Vec::new();
-                    let mut content = None;
-                    match &state_s.donedata {
-                        None => {}
-                        Some(done_data) => {
-                            datamodel.evaluate_params(&done_data.params, &mut name_values);
-                            content = datamodel
-                                .evaluate_content(&done_data.content)
-                                .map(|data| data.lock().unwrap().clone());
-                        }
-                    }
-                    let param_values = if name_values.is_empty() {
-                        None
-                    } else {
-                        Some(name_values)
+                    let (param_values, content) = match &state_s.donedata {
+                        None => (None, None),
+                        Some(done_data) => done_data.evaluate(datamodel),
                     };
 
                     self.enqueue_internal(
@@ -2979,7 +2977,7 @@ impl Fsm {
     ///         if stateList.tail().every(lambda s: isDescendant(s,anc)):
     ///             return anc;
     /// ```
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, unused_variables)]
     fn findLCCA(&self, datamodel: &dyn Datamodel, stateList: &List<StateId>) -> StateId {
         #[cfg(feature = "Trace_Method")]
         self.trace_enter_method(
@@ -3167,6 +3165,7 @@ impl Fsm {
                         self.trace_exit_method(datamodel, "invoke", &[]);
                     }
                     // Error -> abort
+                    datamodel.internal_error_execution();
                     return;
                 }
             };
@@ -3181,6 +3180,8 @@ impl Fsm {
                 && type_name.len() <= (SCXML_INVOKE_TYPE.len() + 1)))
         {
             error!("Unsupported <invoke> type {}", type_name);
+            // Same behaviour as W3C requires for an unsupported type of <send>.
+            datamodel.internal_error_execution();
             #[cfg(feature = "Trace_Method")]
             {
                 self.trace_exit_method(datamodel, "invoke", &[]);
@@ -3216,6 +3217,7 @@ impl Fsm {
                 {
                     self.trace_exit_method(datamodel, "invoke", &[]);
                 }
+                datamodel.internal_error_execution();
                 return;
             }
             Ok(value) => value.lock().unwrap().clone(),
@@ -3257,39 +3259,49 @@ impl Fsm {
             );
         }
 
+        // The global data must not be locked while the session is started: The start needs to lock the
+        // processors, which in turn lock the global data to deliver delayed events.
+        let (mut executor, session_id, actions) = {
+            let global = get_global!(datamodel);
+            (
+                global.executor.clone().unwrap(),
+                global.session_id,
+                global.actions.get_copy(),
+            )
+        };
+        #[cfg(feature = "Trace")]
+        let trace = get_global!(datamodel).tracer.trace_mode();
+
         let result = if src.is_empty() {
             match datamodel.evaluate_content(&inv.content) {
-                None => Err("No content to execute".to_string()),
+                None => {
+                    error!("<invoke> {} has no content to execute", invokeId);
+                    // If there is some content, "evaluate_content" already raised the error.
+                    if inv.content.is_none() {
+                        datamodel.internal_error_execution();
+                    }
+                    #[cfg(feature = "Trace_Method")]
+                    {
+                        self.trace_exit_method(datamodel, "invoke", &[]);
+                    }
+                    return;
+                }
                 Some(content) => {
-                    let mut global = get_global!(datamodel);
-                    let session_id = global.session_id;
-
-                    let actions = global.actions.get_copy();
-                    #[cfg(feature = "Trace")]
-                    let trace = global.tracer.trace_mode();
-                    global
-                        .executor
-                        .as_mut()
-                        .unwrap()
-                        .execute_with_data_from_xml(
-                            content.lock().unwrap().to_string().as_str(),
-                            actions,
-                            &name_values,
-                            Some(session_id),
-                            &invokeId,
-                            FinishMode::DISPOSE,
-                            #[cfg(feature = "Trace")]
-                            trace,
-                        )
+                    let content = content.lock().unwrap().to_string();
+                    executor.execute_with_data_from_xml(
+                        content.as_str(),
+                        actions,
+                        &name_values,
+                        Some(session_id),
+                        &invokeId,
+                        FinishMode::DISPOSE,
+                        #[cfg(feature = "Trace")]
+                        trace,
+                    )
                 }
             }
         } else {
-            let mut global = get_global!(datamodel);
-            let session_id = global.session_id;
-            let actions = global.actions.get_copy();
-            #[cfg(feature = "Trace")]
-            let trace = global.tracer.trace_mode();
-            global.executor.as_mut().unwrap().execute_with_data(
+            executor.execute_with_data(
                 src.to_string().as_str(),
                 actions,
                 &name_values,
@@ -3310,7 +3322,10 @@ impl Fsm {
                     .insert(invokeId, session);
             }
             Err(error) => {
-                error!("Execute of '{}' failed: {}", src, error)
+                error!("Execute of '{}' failed: {}", src, error);
+                // W3C: 'error.communication' covers errors occurring while trying to communicate
+                // with external entities, such as those arising from <send> and <invoke>.
+                datamodel.internal_error_communication(&Event::new_simple("invoke"));
             }
         }
         #[cfg(feature = "Trace_Method")]
@@ -3501,6 +3516,21 @@ impl DoneData {
             content: None,
             params: None,
         }
+    }
+
+    /// Evaluates the parameters and the content for "_event.data" of the done event.
+    fn evaluate(&self, datamodel: &mut dyn Datamodel) -> (Option<Vec<ParamPair>>, Option<Data>) {
+        let mut name_values = Vec::new();
+        datamodel.evaluate_params(&self.params, &mut name_values);
+        let content = datamodel
+            .evaluate_event_content(&self.content)
+            .map(|data| data.lock().unwrap().clone());
+        let param_values = if name_values.is_empty() {
+            None
+        } else {
+            Some(name_values)
+        };
+        (param_values, content)
     }
 }
 
@@ -4231,6 +4261,75 @@ mod tests {
         os1.add("Abc".to_string());
         os1.clear();
         assert!(os1.isEmpty());
+    }
+
+    /// W3C: The content of \<donedata> is part of "done.invoke.id".
+    #[test]
+    #[cfg(feature = "xml")]
+    fn done_data_is_returned_to_the_invoking_session() {
+        let datamodels = [
+            #[cfg(feature = "RfsmExpressionModel")]
+            "rfsm-expression",
+            #[cfg(feature = "ECMAScriptModel")]
+            "ecmascript",
+        ];
+        for (done_data, condition) in [
+            (
+                "<param name='k' expr='v'/><param name='l' location='l'/>",
+                "_event.data.k == 2 &amp;&amp; _event.data.l[1] == 7",
+            ),
+            ("<content expr='l'/>", "_event.data[1] == 7"),
+            ("<content>21</content>", "_event.data == 21"),
+            (
+                "<content>some text</content>",
+                "_event.data == \"some text\"",
+            ),
+            // The illegal parameter is ignored
+            (
+                "<param name='k' expr='nope'/><param name='l' expr='3'/>",
+                "_event.data.l == 3",
+            ),
+        ] {
+            for parent in datamodels {
+                for child in datamodels {
+                    let condition = if parent == "ecmascript" {
+                        condition.to_string()
+                    } else {
+                        condition.replace("&amp;&amp;", "&amp;")
+                    };
+                    let xml = format!(
+                        "<scxml datamodel='{}'><state id='s0'>
+                           <invoke type='scxml' id='i'><content>
+                             <scxml datamodel='{}'>
+                               <datamodel><data id='v' expr='1'/><data id='l' expr='[6,7]'/></datamodel>
+                               <final id='f'>
+                                 <onentry><assign location='v' expr='2'/></onentry>
+                                 <donedata>{}</donedata>
+                               </final>
+                             </scxml></content></invoke>
+                           <transition event='done.invoke.i' cond='{}' target='pass'/>
+                           <transition event='*' target='fail'/></state>
+                         <final id='pass'/><final id='fail'/></scxml>",
+                        parent, child, done_data, condition
+                    );
+                    let fsm = crate::scxml_reader::parse_from_xml(xml.clone()).unwrap();
+                    assert!(
+                        crate::test::run_test_manual(
+                            "done_data",
+                            &std::collections::HashMap::new(),
+                            fsm,
+                            &Vec::new(),
+                            #[cfg(feature = "Trace")]
+                            crate::tracer::TraceMode::NONE,
+                            5000,
+                            &vec!["pass".to_string()],
+                        ),
+                        "{}",
+                        xml
+                    );
+                }
+            }
+        }
     }
 
     #[test]

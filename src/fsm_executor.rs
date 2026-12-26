@@ -169,11 +169,10 @@ impl FsmExecutor {
 
     /// Shutdown of all FSMs and IO-Processors.
     pub fn shutdown(&mut self) {
-        let mut guard = self.state.lock().unwrap();
-        while !guard.processors.is_empty() {
-            if let Some(pp) = guard.processors.pop() {
-                pp.lock().unwrap().shutdown();
-            }
+        // Don't lock a processor while the state is locked, see "start_fsm".
+        let processors = std::mem::take(&mut self.state.lock().unwrap().processors);
+        for pp in processors.iter().rev() {
+            pp.lock().unwrap().shutdown();
         }
     }
 
@@ -262,6 +261,7 @@ impl FsmExecutor {
                 Ok(session)
             }
             Err(message) => {
+                #[cfg(feature = "Debug")]
                 debug!("Error: {}", message);
                 Err(message)
             }
@@ -328,17 +328,65 @@ impl FsmExecutor {
         )
     }
 
-    /// Sends some event to a session.
+    /// Sends some event to a session.\
+    /// Returns the event as error if the session is unknown or already finished.
     pub fn send_to_session(
         &self,
         session_id: SessionId,
         event: Event,
     ) -> Result<(), SendError<Box<Event>>> {
         match self.get_session_sender(session_id) {
-            None => {
-                todo!("Handling of unknown session")
-            }
+            None => Err(SendError(Box::new(event))),
             Some(sender) => sender.send(Box::new(event)),
         }
+    }
+}
+
+#[cfg(all(test, feature = "RfsmExpressionModel", feature = "xml"))]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::scxml_reader;
+    use crate::test::run_test_manual;
+    #[cfg(feature = "Trace")]
+    use crate::tracer::TraceMode;
+
+    /// Invoked sessions send events while the parent is still starting other sessions and
+    /// receives delayed events. This must not result in a deadlock.
+    #[test]
+    fn sessions_can_send_while_others_are_started() {
+        const COUNT: usize = 50;
+        let invoke = "<invoke type='scxml'><content>\
+            <scxml initial='end' datamodel='rfsm-expression'><final id='end'/></scxml>\
+            </content></invoke>";
+        let delayed_sends: String = (1..=COUNT)
+            .map(|delay| format!("<send event='tick' delay='{}ms'/>", delay))
+            .collect();
+        let fsm = scxml_reader::parse_from_xml(format!(
+            "<scxml initial='main' datamodel='rfsm-expression'>
+  <datamodel><data id='open' expr='{}'/></datamodel>
+  <state id='main'>
+    <onentry>{}</onentry>
+    {}
+    <transition event='done.invoke' cond='open == 1' target='pass'/>
+    <transition event='done.invoke'><assign location='open' expr='open - 1'/></transition>
+  </state>
+  <final id='pass'/>
+</scxml>",
+            COUNT,
+            delayed_sends,
+            invoke.repeat(COUNT)
+        ))
+        .unwrap();
+        assert!(run_test_manual(
+            "sessions_can_send_while_others_are_started",
+            &HashMap::new(),
+            fsm,
+            &Vec::new(),
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+            10000,
+            &vec!["pass".to_string()],
+        ));
     }
 }

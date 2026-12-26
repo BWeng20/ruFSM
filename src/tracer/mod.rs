@@ -77,6 +77,7 @@ impl FromStr for TraceMode {
 /// Trait used to trace methods and
 /// states inside the FSM. What is traced can be controlled by
 /// [Tracer::enable_trace] and [Tracer::disable_trace], see [TraceMode].
+#[allow(unused_variables)]
 pub trait Tracer: Send + Debug {
     /// Needed by a minimalistic implementation. Default methods below call this
     /// Method with a textual representation of the trace-event.
@@ -261,6 +262,7 @@ pub trait Tracer: Send + Debug {
     fn trace_mode(&self) -> TraceMode;
 }
 
+#[allow(unused_variables)]
 impl Tracer for DefaultTracer {
     fn trace(&self, session_id: SessionId, msg: &str) {
         info!(
@@ -342,10 +344,12 @@ impl DefaultTracer {
         TRACE_INDENT.with_borrow(|v| *v)
     }
 
+    #[cfg(feature = "Trace_Method")]
     fn increase_indent() {
         TRACE_INDENT.with_borrow_mut(|v| *v += 2);
     }
 
+    #[cfg(feature = "Trace_Method")]
     fn decrease_indent() {
         TRACE_INDENT.with_borrow_mut(|v| {
             if *v > 2 {

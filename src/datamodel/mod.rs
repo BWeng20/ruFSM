@@ -1,6 +1,7 @@
 //! Defines the API used to access the data models.
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt;
@@ -9,13 +10,16 @@ use std::ops::Deref;
 use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 
 use crate::actions::ActionMap;
-use crate::common::{debug, error, info, warn};
+#[cfg(feature = "Debug")]
+use crate::common::debug;
+use crate::common::{error, info};
 use crate::event_io_processor::EventIOProcessor;
 use crate::expression_engine::lexer::{ExpressionLexer, Token};
 use crate::fsm::{
     vec_to_string, CommonContent, Event, ExecutableContentId, Fsm, GlobalData, InvokeId, ParamPair,
     Parameter, State, StateId,
 };
+#[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
 
 #[cfg(feature = "ECMAScriptModel")]
@@ -185,8 +189,8 @@ pub trait Datamodel {
 
     /// Convenient function to retrieve a value that has an alternative expression-value.\
     /// If value_expression is empty, Ok(value) is returned (if empty or not). If the expression
-    /// results in error Err(message) and "error.execute" is put in internal queue.
-    /// See [internal_error_execution](Datamodel::internal_error_execution).
+    /// results in an error, Err(message) is returned. As for [execute](Datamodel::execute), the
+    /// caller has to put "error.execution" in the internal queue.
     fn get_expression_alternative_value(
         &mut self,
         value: &Data,
@@ -195,7 +199,7 @@ pub trait Datamodel {
         if value_expression.is_empty() {
             Ok(create_data_arc(value.clone()))
         } else {
-            match self.execute(value_expression) {
+            match self.execute_expression(value_expression) {
                 Err(_msg) => {
                     // Error -> Abort
                     Err("execution failed".to_string())
@@ -236,12 +240,24 @@ pub trait Datamodel {
     }
 
     /// Executes a script.\
-    /// If the script execution fails, "error.execute" shall be put
-    /// inside the internal event queue.
-    /// See [internal_error_execution](Datamodel::internal_error_execution).
+    /// If the script execution fails, Err(message) is returned. The implementation shall not put
+    /// "error.execution" in the internal event queue. This has to be done by the caller, as only the
+    /// caller knows the context, e.g. the send id.
+    /// See [internal_error_execution](Datamodel::internal_error_execution) and
+    /// [internal_error_execution_for_event](Datamodel::internal_error_execution_for_event).
     fn execute(&mut self, script: &Data) -> Result<DataArc, String>;
 
-    /// Executes a for-each loop
+    /// Executes a value expression. For errors the same rules as for [execute](Datamodel::execute)
+    /// apply.\
+    /// Needs to be implemented only if the datamodel distinguishes scripts and expressions.
+    fn execute_expression(&mut self, expression: &Data) -> Result<DataArc, String> {
+        self.execute(expression)
+    }
+
+    /// Executes a for-each loop.\
+    /// If the array or the item is illegal, "error.execution" is put inside the internal event queue
+    /// and false is returned. In this case or if the body returns false, the caller has to abort the
+    /// block that contains the loop.
     fn execute_for_each(
         &mut self,
         array_expression: &Data,
@@ -255,6 +271,8 @@ pub trait Datamodel {
     /// but all data models must support the 'In()' predicate, which takes a state ID as its
     /// argument and returns true if the state machine is in that state.\
     /// Conditional expressions in conformant SCXML documents should not have side effects.
+    /// If the evaluation fails, Err(message) is returned and the caller has to put "error.execution"
+    /// in the internal event queue.
     /// #Actual Implementation:
     /// As no side effects shall occur, this method should be "&self". But we assume that most script-engines have
     /// no read-only "eval" function and such method may be hard to implement.
@@ -295,6 +313,12 @@ pub trait Datamodel {
         get_global!(self).enqueue_internal(Event::error_communication(event));
     }
 
+    /// Evaluates a content element for "_event.data".\
+    /// The interpretation of static content depends on the datamodel, by default it is used as it is.
+    fn evaluate_event_content(&mut self, content: &Option<CommonContent>) -> Option<DataArc> {
+        self.evaluate_content(content)
+    }
+
     /// Evaluates a content element.\
     /// Returns the static content or executes the expression.
     fn evaluate_content(&mut self, content: &Option<CommonContent>) -> Option<DataArc> {
@@ -313,7 +337,7 @@ pub trait Datamodel {
                         }
                     }
                     Some(expr) => {
-                        match self.execute(&str_to_source(expr.as_str())) {
+                        match self.execute_expression(&str_to_source(expr.as_str())) {
                             Err(msg) => {
                                 // W3C:\
                                 // If the evaluation of 'expr' produces an error, the Processor must place
@@ -357,7 +381,7 @@ pub trait Datamodel {
                             }
                         }
                     } else if !param.expr.is_empty() {
-                        match self.execute(&str_to_source(param.expr.as_str())) {
+                        match self.execute_expression(&str_to_source(param.expr.as_str())) {
                             Err(msg) => {
                                 //  W3C:\
                                 // ...if the evaluation of the 'expr' produces an error, the SCXML
@@ -617,7 +641,7 @@ pub fn operation_plus(left: &Data, right: &Data) -> Data {
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) + d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double(d1 + (*d2 as f64)),
             (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_add(*i2)),
-            _ => Data::Error("Internal Error in '+' operation".to_string()),
+            _ => Data::Error("Wrong argument types for '+'".to_string()),
         }
     } else {
         match (left, right) {
@@ -689,7 +713,7 @@ pub fn operation_minus(left: &Data, right: &Data) -> Data {
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) - d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double(d1 - (*d2 as f64)),
             (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_sub(*i2)),
-            _ => Data::Error("Internal Error in '-' operation".to_string()),
+            _ => Data::Error("Wrong argument types for '-'".to_string()),
         }
     } else {
         Data::Error("Wrong argument types for '-'".to_string())
@@ -704,7 +728,7 @@ pub fn operation_multiply(left: &Data, right: &Data) -> Data {
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) * d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double((*d1) * (*d2 as f64)),
             (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_mul(*i2)),
-            _ => Data::Error("Internal Error in '*' operation".to_string()),
+            _ => Data::Error("Wrong argument types for '*'".to_string()),
         }
     } else {
         Data::Error("Wrong argument types for '*'".to_string())
@@ -715,9 +739,11 @@ pub fn operation_multiply(left: &Data, right: &Data) -> Data {
 pub fn operation_divide(left: &Data, right: &Data) -> Data {
     if left.is_numeric() && right.is_numeric() {
         let right_value = right.as_number();
+        if right_value == 0f64 {
+            return Data::Error("Division by 0".to_string());
+        }
         let r = left.as_number() / right_value;
         if r.is_nan() {
-            // This covers also division by 0.
             Data::Error("Result of '/' is NaN".to_string())
         } else {
             Data::Double(r)
@@ -730,93 +756,70 @@ pub fn operation_divide(left: &Data, right: &Data) -> Data {
 /// Implements a "%" modulus (remainder) operation on Data items.
 pub fn operation_modulus(left: &Data, right: &Data) -> Data {
     if left.is_numeric() && right.is_numeric() {
-        match (left, right) {
-            (Data::Double(d1), Data::Double(d2)) => Data::Double(d1 % d2),
-            (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) % d2),
-            (Data::Double(d1), Data::Integer(d2)) => Data::Double((*d1) % (*d2 as f64)),
-            (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1 % i2),
-            _ => Data::Error("Internal Error in '%' operation".to_string()),
+        let r = match (left, right) {
+            (Data::Double(d1), Data::Double(d2)) => d1 % d2,
+            (Data::Integer(d1), Data::Double(d2)) => (*d1 as f64) % d2,
+            (Data::Double(d1), Data::Integer(d2)) => (*d1) % (*d2 as f64),
+            (Data::Integer(_), Data::Integer(0)) => f64::NAN,
+            // "wrapping" because i64::MIN % -1 overflows.
+            (Data::Integer(i1), Data::Integer(i2)) => return Data::Integer(i1.wrapping_rem(*i2)),
+            _ => return Data::Error("Wrong argument types for '%'".to_string()),
+        };
+        if r.is_nan() {
+            // This covers also modulus by 0.
+            Data::Error("Result of '%' is NaN".to_string())
+        } else {
+            Data::Double(r)
         }
     } else {
         Data::Error("Wrong argument types for '%'".to_string())
     }
 }
 
-/// Implements a "<" (less) operation on Data items.
-pub fn operation_less(
-    left: &crate::datamodel::Data,
-    right: &crate::datamodel::Data,
-) -> crate::datamodel::Data {
-    if left.is_numeric() && right.is_numeric() {
-        Data::Boolean(left.as_number() < right.as_number())
+/// Implements the comparison of Data items. Only two numbers or two strings can be compared.
+fn operation_compare(
+    left: &Data,
+    right: &Data,
+    operator: &str,
+    is_match: fn(Ordering) -> bool,
+) -> Data {
+    let ordering = if left.is_numeric() && right.is_numeric() {
+        left.as_number().partial_cmp(&right.as_number())
     } else {
         match (left, right) {
+            (_, Data::Error(err)) | (Data::Error(err), _) => return Data::Error(err.clone()),
             (Data::String(_) | Data::Source(_), Data::String(_) | Data::Source(_)) => {
-                Data::Boolean(left.to_string() < right.to_string())
+                Some(left.to_string().cmp(&right.to_string()))
             }
             _ => {
-                #[cfg(feature = "Debug")]
-                warn!("'<' supports only numeric or string types");
-                Data::Boolean(false)
+                return Data::Error(format!(
+                    "'{}' supports only two numeric or two string types",
+                    operator
+                ))
             }
         }
-    }
+    };
+    Data::Boolean(ordering.is_some_and(is_match))
+}
+
+/// Implements a "<" (less) operation on Data items.
+pub fn operation_less(left: &Data, right: &Data) -> Data {
+    operation_compare(left, right, "<", Ordering::is_lt)
 }
 
 /// Implements a "<=" (less or equal) operation on Data items.
-pub fn operation_less_equal(
-    left: &crate::datamodel::Data,
-    right: &crate::datamodel::Data,
-) -> crate::datamodel::Data {
-    if left.is_numeric() && right.is_numeric() {
-        Data::Boolean(left.as_number() <= right.as_number())
-    } else {
-        match (left, right) {
-            (Data::String(_) | Data::Source(_), Data::String(_) | Data::Source(_)) => {
-                Data::Boolean(left.to_string() <= right.to_string())
-            }
-            _ => {
-                #[cfg(feature = "Debug")]
-                warn!("'<=' supports only numeric or string types");
-                Data::Boolean(false)
-            }
-        }
-    }
+pub fn operation_less_equal(left: &Data, right: &Data) -> Data {
+    operation_compare(left, right, "<=", Ordering::is_le)
 }
 
 /// Implements a ">" (greater) operation on Data items.
-pub fn operation_greater(
-    left: &crate::datamodel::Data,
-    right: &crate::datamodel::Data,
-) -> crate::datamodel::Data {
-    if left.is_numeric() && right.is_numeric() {
-        Data::Boolean(left.as_number() > right.as_number())
-    } else {
-        match (left, right) {
-            (Data::String(_) | Data::Source(_), Data::String(_) | Data::Source(_)) => {
-                Data::Boolean(left.to_string() > right.to_string())
-            }
-            _ => Data::Error("'>' supports only numeric or string types".to_string()),
-        }
-    }
+pub fn operation_greater(left: &Data, right: &Data) -> Data {
+    operation_compare(left, right, ">", Ordering::is_gt)
 }
 
 /// Implements a ">=" (greater or equal) operation on Data items.
 pub fn operation_greater_equal(left: &Data, right: &Data) -> Data {
-    if left.is_numeric() && right.is_numeric() {
-        Data::Boolean(left.as_number() >= right.as_number())
-    } else {
-        match (left, right) {
-            (Data::String(_) | Data::Source(_), Data::String(_) | Data::Source(_)) => {
-                Data::Boolean(left.to_string() >= right.to_string())
-            }
-            _ => {
-                #[cfg(feature = "Debug")]
-                warn!("'>=' supports only numeric or string types");
-                Data::Boolean(false)
-            }
-        }
-    }
+    operation_compare(left, right, ">=", Ordering::is_ge)
 }
 
 /// Implements a "==" (equal) operation on Data items.
@@ -854,6 +857,10 @@ pub struct SourceCode {
     /// The unique Id of the script. Unique only inside the current life-cycle.\
     /// Invalid if 0-
     pub source_id: SourceId,
+
+    /// True for the text of a \<data> element (content or "src"), false for scripts and expressions.\
+    /// The interpretation of text depends on the datamodel, by default it is used as expression.
+    pub is_text: bool,
 }
 
 impl SourceCode {
@@ -861,11 +868,25 @@ impl SourceCode {
         SourceCode {
             source: source.to_string(),
             source_id,
+            is_text: false,
         }
     }
 
     pub fn new_move(source: String, source_id: SourceId) -> SourceCode {
-        SourceCode { source, source_id }
+        SourceCode {
+            source,
+            source_id,
+            is_text: false,
+        }
+    }
+
+    /// Creates the source for the text of a \<data> element.
+    pub fn new_text(source: String, source_id: SourceId) -> SourceCode {
+        SourceCode {
+            source,
+            source_id,
+            is_text: true,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -964,9 +985,19 @@ pub fn numeric_to_integer(data: &Data) -> Option<i64> {
     }
 }
 
+/// Pairs of elements that are currently compared.
+type ActiveCompares = Vec<(*const Mutex<Data>, *const Mutex<Data>)>;
+
 impl PartialEq for Data {
     fn eq(&self, other: &Self) -> bool {
-        if std::ptr::eq(&self, &other) {
+        self.equals(other, &mut ActiveCompares::new())
+    }
+}
+
+impl Data {
+    /// Implementation of "eq". See [DataArc::equals] for the usage of "active".
+    fn equals(&self, other: &Self, active: &mut ActiveCompares) -> bool {
+        if std::ptr::eq(self, other) {
             true
         } else {
             match (self, other) {
@@ -981,8 +1012,8 @@ impl PartialEq for Data {
                         return false;
                     }
                     for index in 0..a.len() {
-                        // Use deadlock-free eq function of DataArc.
-                        if !a[index].eq(&b[index]) {
+                        // Use deadlock-free compare function of DataArc.
+                        if !a[index].equals(&b[index], active) {
                             return false;
                         }
                     }
@@ -994,8 +1025,8 @@ impl PartialEq for Data {
                     }
                     for (key, value) in a {
                         if let Some(other_value) = b.get(key) {
-                            // Use deadlock-free eq function of DataArc.
-                            if !value.eq(other_value) {
+                            // Use deadlock-free compare function of DataArc.
+                            if !value.equals(other_value, active) {
                                 return false;
                             }
                         } else {
@@ -1187,14 +1218,78 @@ impl DataArc {
             self.flags &= !DATA_FLAG_READONLY;
         }
     }
+
+    /// Get a member of this element. Members of read-only elements are also read-only.
+    pub fn as_member_of(&self, parent: &DataArc) -> DataArc {
+        let mut member = self.clone();
+        member.set_readonly(self.is_readonly() || parent.is_readonly());
+        member
+    }
+
+    /// Creates a copy with copies of all elements. The copy is always writable and
+    /// modifications have no effect on the original.
+    pub fn deep_copy(&self) -> DataArc {
+        self.copy_elements(&mut Vec::new())
+    }
+
+    /// Implementation of "deep_copy".\
+    /// active - The elements that are currently copied by the callers, together with the copy.
+    /// Needed for elements that contain themselves.
+    fn copy_elements(&self, active: &mut Vec<(*const Mutex<Data>, DataArc)>) -> DataArc {
+        let key = Arc::as_ptr(&self.arc);
+        if let Some((_, copy)) = active.iter().find(|(original, _)| *original == key) {
+            return copy.clone();
+        }
+        let copy = create_data_arc(Data::Null());
+        active.push((key, copy.clone()));
+        // No lock is held while the elements are copied, as they can contain this element.
+        let data = match self.lock().unwrap().clone() {
+            Data::Array(array) => Data::Array(
+                array
+                    .iter()
+                    .map(|item| item.copy_elements(active))
+                    .collect(),
+            ),
+            Data::Map(map) => Data::Map(
+                map.iter()
+                    .map(|(key, item)| (key.clone(), item.copy_elements(active)))
+                    .collect(),
+            ),
+            data => data,
+        };
+        active.pop();
+        *copy.lock().unwrap() = data;
+        copy
+    }
 }
 
 impl PartialEq for DataArc {
     fn eq(&self, other: &Self) -> bool {
-        // It's really important to check first of both arc reference the same object, otherwise the compare
-        // a deadlock will occur.
-        Arc::ptr_eq(&self.arc, &other.arc)
-            || self.arc.lock().unwrap().eq(other.lock().unwrap().deref())
+        self.equals(other, &mut ActiveCompares::new())
+    }
+}
+
+impl DataArc {
+    /// Implementation of "eq".\
+    /// active - The pairs that are currently compared by the callers. As elements can contain
+    /// themselves, a pair that is already in progress must not be compared again.
+    fn equals(&self, other: &Self, active: &mut ActiveCompares) -> bool {
+        if Arc::ptr_eq(&self.arc, &other.arc) {
+            return true;
+        }
+        let pair = (Arc::as_ptr(&self.arc), Arc::as_ptr(&other.arc));
+        if active.contains(&pair) {
+            return true;
+        }
+        // Compare copies: One side can contain the other, so holding a lock during the compare can
+        // result in a deadlock. Elements of arrays and maps are not copied, only the references.
+        let left = self.arc.lock().unwrap().clone();
+        let right = other.arc.lock().unwrap().clone();
+
+        active.push(pair);
+        let r = left.equals(&right, active);
+        active.pop();
+        r
     }
 }
 

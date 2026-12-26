@@ -26,6 +26,10 @@ fn main() {
         TraceMode::ALL,
     ));
 
+    RFsmExpressionDatamodel::add_internal_functions_to_wrapper(
+        &mut ec.global_data.lock().unwrap().actions,
+    );
+
     for s in final_args {
         let rs = ExpressionParser::execute_str(s.as_str(), &mut ec.global_data.lock().unwrap());
 

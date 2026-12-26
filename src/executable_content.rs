@@ -10,7 +10,9 @@ use std::sync::atomic::Ordering;
 use crate::common::debug;
 use crate::common::{error, warn};
 use crate::datamodel::{str_to_source, Data, Datamodel, ToAny, SCXML_EVENT_PROCESSOR};
-use crate::event_io_processor::scxml_event_io_processor::SCXML_TARGET_INTERNAL;
+use crate::event_io_processor::scxml_event_io_processor::{
+    SCXML_EVENT_PROCESSOR_SHORT_TYPE, SCXML_TARGET_INTERNAL,
+};
 use crate::expression_engine::lexer::ExpressionLexer;
 use crate::fsm::{
     vec_to_string, CommonContent, Event, EventType, ExecutableContentId, Fsm, ParamPair, Parameter,
@@ -285,8 +287,16 @@ impl Expression {
 
 impl ExecutableContent for Expression {
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) -> bool {
-        let r = datamodel.execute(&self.content);
-        r.is_ok()
+        if self.content.is_empty() {
+            return true;
+        }
+        match datamodel.execute(&self.content) {
+            Ok(_) => true,
+            Err(_msg) => {
+                datamodel.internal_error_execution();
+                false
+            }
+        }
     }
 
     fn get_type(&self) -> u8 {
@@ -311,12 +321,15 @@ impl Log {
 
 impl ExecutableContent for Log {
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) -> bool {
-        match &datamodel.execute(&self.expression) {
+        match &datamodel.execute_expression(&self.expression) {
             Ok(msg) => {
                 datamodel.log(msg.lock().unwrap().to_string().as_str());
                 true
             }
-            Err(_msg) => false,
+            Err(_msg) => {
+                datamodel.internal_error_execution();
+                false
+            }
         }
     }
 
@@ -343,12 +356,17 @@ impl If {
 
 impl ExecutableContent for If {
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm) -> bool {
-        let r = datamodel
-            .execute_condition(&self.condition)
-            .unwrap_or_else(|e| {
+        let r = match datamodel.execute_condition(&self.condition) {
+            Ok(r) => r,
+            Err(e) => {
+                // W3C: If the evaluation causes an error, the SCXML Processor MUST treat the
+                // expression as if it evaluated to 'false' and MUST place the error
+                // 'error.execution' in the internal event queue.
                 warn!("Condition {} can't be evaluated. {}", self.condition, e);
+                datamodel.internal_error_execution();
                 false
-            });
+            }
+        };
         if r {
             if self.content != 0 {
                 for e in fsm
@@ -465,15 +483,21 @@ impl ExecutableContent for Cancel {
     /// the specified id. Note, however, that it can not be guaranteed to succeed, for example if
     /// the event has already been delivered by the time the \<cancel> tag executes.
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) -> bool {
-        if let Ok(send_id) = datamodel.get_expression_alternative_value(
+        match datamodel.get_expression_alternative_value(
             &str_to_source(self.send_id.as_str()),
             &self.send_id_expr,
         ) {
-            get_global!(datamodel)
-                .delayed_send
-                .remove(&send_id.lock().unwrap().to_string());
-        };
-        true
+            Ok(send_id) => {
+                get_global!(datamodel)
+                    .delayed_send
+                    .remove(&send_id.lock().unwrap().to_string());
+                true
+            }
+            Err(_msg) => {
+                datamodel.internal_error_execution();
+                false
+            }
+        }
     }
 
     fn get_type(&self) -> u8 {
@@ -493,24 +517,7 @@ impl ExecutableContent for SendParameters {
     /// If unable to dispatch, place "error.communication" in internal queue
     /// If target is not supported, place "error.execution" in internal queue
     fn execute(&self, datamodel: &mut dyn Datamodel, fsm: &Fsm) -> bool {
-        let target =
-            match datamodel.get_expression_alternative_value(&self.target, &self.target_expr) {
-                Ok(value) => value,
-                Err(_) => {
-                    // Error -> abort
-                    return false;
-                }
-            };
-
-        let event_name =
-            match datamodel.get_expression_alternative_value(&self.event, &self.event_expr) {
-                Ok(value) => value,
-                Err(_) => {
-                    // Error -> abort
-                    return false;
-                }
-            };
-
+        // The id is needed first, as all errors have to contain it.
         let send_id = if self.name_location.is_empty() {
             if self.name.is_empty() {
                 None
@@ -541,13 +548,59 @@ impl ExecutableContent for SendParameters {
             Some(generated_id)
         };
 
+        let target =
+            match datamodel.get_expression_alternative_value(&self.target, &self.target_expr) {
+                Ok(value) => value,
+                Err(_) => {
+                    // Error -> abort
+                    datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
+                    return false;
+                }
+            };
+
+        let event_name =
+            match datamodel.get_expression_alternative_value(&self.event, &self.event_expr) {
+                Ok(value) => value,
+                Err(_) => {
+                    // Error -> abort
+                    datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
+                    return false;
+                }
+            };
+
+        let type_val_string =
+            match datamodel.get_expression_alternative_value(&self.type_value, &self.type_expr) {
+                Ok(type_val) => {
+                    let type_guard = type_val.lock().unwrap();
+                    if type_guard.is_empty() {
+                        SCXML_EVENT_PROCESSOR.to_string()
+                    } else {
+                        type_guard.to_string()
+                    }
+                }
+                Err(err) => {
+                    error!("Failed to evaluate send type: {}", err);
+                    datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
+                    return false;
+                }
+            };
+        let type_val_str = type_val_string.as_str();
+
         let mut data_vec = Vec::new();
 
         let mut content = None;
 
         // A conformant document MUST NOT specify "namelist" or <param> with <content>.
         if self.content.is_some() {
-            if let Some(content_data) = datamodel.evaluate_content(&self.content) {
+            // The interpretation of the content depends on the processor. Others get the plain text.
+            let content_data = if type_val_str == SCXML_EVENT_PROCESSOR
+                || type_val_str == SCXML_EVENT_PROCESSOR_SHORT_TYPE
+            {
+                datamodel.evaluate_event_content(&self.content)
+            } else {
+                datamodel.evaluate_content(&self.content)
+            };
+            if let Some(content_data) = content_data {
                 content = Some(content_data.lock().unwrap().clone())
             }
         } else {
@@ -555,7 +608,7 @@ impl ExecutableContent for SendParameters {
             for name in self.name_list.as_slice() {
                 match datamodel.get_by_location(name) {
                     Err(_msg) => {
-                        // Error -> Abort
+                        // Error -> Abort. "get_by_location" already added "error.execution"
                         return false;
                     }
                     Ok(value) => {
@@ -566,9 +619,10 @@ impl ExecutableContent for SendParameters {
         }
 
         let delay_ms = if !self.delay_expr.is_empty() {
-            match datamodel.execute(&self.delay_expr) {
+            match datamodel.execute_expression(&self.delay_expr) {
                 Err(_msg) => {
                     // Error -> Abort
+                    datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
                     return false;
                 }
                 Ok(delay) => parse_duration_to_milliseconds(&delay.lock().unwrap().to_string()),
@@ -591,24 +645,14 @@ impl ExecutableContent for SendParameters {
             datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
             return false;
         }
-        let type_result =
-            datamodel.get_expression_alternative_value(&self.type_value, &self.type_expr);
 
-        let type_val = match type_result {
-            Ok(val) => val,
-            Err(err) => {
-                error!("Failed to evaluate send type: {}", err);
-                datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
-                return false;
-            }
+        let Some(iop) = datamodel.get_io_processor(type_val_str) else {
+            // W3C:  If the SCXML Processor does not support the type that is specified,
+            // it must place the event error.execution on the internal event queue.
+            error!("Unknown io-processor {}", type_val_str);
+            datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
+            return false;
         };
-
-        let type_val_string = if type_val.lock().unwrap().is_empty() {
-            SCXML_EVENT_PROCESSOR.to_string()
-        } else {
-            type_val.lock().unwrap().to_string()
-        };
-        let type_val_str = type_val_string.as_str();
 
         let event = Event {
             name: event_name.lock().unwrap().to_string(),
@@ -625,52 +669,39 @@ impl ExecutableContent for SendParameters {
             content,
         };
 
-        let result = if delay_ms > 0 {
-            let iop_opt = datamodel.get_io_processor(type_val_str);
-            if let Some(iop) = iop_opt {
-                let iopc = iop.clone();
-                #[cfg(feature = "Debug")]
-                debug!("schedule '{}' for {}", event, delay_ms);
-                let global_clone = datamodel.global_s().clone();
-                let send_id_clone = send_id.clone();
-                let target_str = target_guard.to_string();
-                let tg = fsm.schedule(delay_ms, move || {
-                    if let Some(sid) = &send_id_clone {
-                        global_clone.lock().unwrap().delayed_send.remove(sid);
-                    }
-                    iopc.lock()
+        if delay_ms > 0 {
+            #[cfg(feature = "Debug")]
+            debug!("schedule '{}' for {}", event, delay_ms);
+            let global_clone = datamodel.global_s().clone();
+            let send_id_clone = send_id.clone();
+            let target_str = target_guard.to_string();
+            let tg = fsm.schedule(delay_ms, move || {
+                if let Some(sid) = &send_id_clone {
+                    global_clone.lock().unwrap().delayed_send.remove(sid);
+                }
+                iop.lock()
+                    .unwrap()
+                    .send(&global_clone, target_str.as_str(), event.clone());
+            });
+            if let Some(g) = tg {
+                if let Some(sid) = &send_id {
+                    datamodel
+                        .global()
+                        .lock()
                         .unwrap()
-                        .send(&global_clone, target_str.as_str(), event.clone());
-                });
-                if let Some(g) = tg {
-                    if let Some(sid) = &send_id {
-                        datamodel
-                            .global()
-                            .lock()
-                            .unwrap()
-                            .delayed_send
-                            .insert(sid.clone(), g);
-                    } else {
-                        g.ignore();
-                    }
-                };
-                true
-            } else {
-                error!("Unknown io-processor {}", type_val_str);
-                false
-            }
+                        .delayed_send
+                        .insert(sid.clone(), g);
+                } else {
+                    g.ignore();
+                }
+            };
+            true
         } else {
             #[cfg(feature = "Debug")]
             debug!("send '{}' to '{}'", event, target_guard);
-            datamodel.send(type_val_str, &target_guard, event.clone())
-        };
-
-        if !result {
-            // W3C:  If the SCXML Processor does not support the type that is specified,
-            // it must place the event error.execution on the internal event queue.
-            datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
-        };
-        result
+            // If this fails, the processor already added the matching error.
+            datamodel.send(type_val_str, &target_guard, event)
+        }
     }
 
     fn get_type(&self) -> u8 {
@@ -767,5 +798,199 @@ mod tests {
 
         assert_eq!(parse_duration_to_milliseconds("x1S"), -1);
         assert_eq!(parse_duration_to_milliseconds("1Sx"), -1);
+    }
+
+    #[cfg(feature = "xml")]
+    mod errors {
+        use std::collections::HashMap;
+
+        use crate::scxml_reader;
+        use crate::test::run_test_manual;
+        #[cfg(feature = "Trace")]
+        use crate::tracer::TraceMode;
+
+        const DATAMODELS: &[&str] = &[
+            #[cfg(feature = "RfsmExpressionModel")]
+            "rfsm-expression",
+            #[cfg(feature = "ECMAScriptModel")]
+            "ecmascript",
+        ];
+
+        /// Runs the content in "onentry" and the invoke in a state and checks the result:
+        /// * aborted - The expected error was raised once, the remaining block was skipped.
+        /// * continued - The expected error was raised once, the remaining block was executed.
+        /// * noError - The expected error was not raised.
+        /// * wrongError - The error was raised, but doesn't match the condition.
+        /// * tooManyErrors - More than one error was raised.
+        fn check(content: &str, invoke: &str, error: &str, cond: &str, expected: &str) {
+            for datamodel in DATAMODELS {
+                let xml = format!(
+                    r##"<scxml initial="s0" datamodel="{datamodel}">
+  <datamodel><data id="v" expr="1"/></datamodel>
+  <state id="s0">
+    <onentry>{content}<raise event="blockContinued"/></onentry>
+    <onentry><raise event="end"/></onentry>
+    <transition event="{error}" cond="{cond}" target="gotError"/>
+    <transition event="{error}" target="wrongError"/>
+    <transition event="*" target="noError"/>
+  </state>
+  <state id="gotError">
+    <transition event="error" target="tooManyErrors"/>
+    <transition event="blockContinued" target="continued"/>
+    <transition event="end" target="aborted"/>
+  </state>
+  <state id="invoking">{invoke}
+    <transition event="{error}" target="gotErrorOfInvoke"/>
+    <transition event="*" target="noError"/>
+  </state>
+  <state id="gotErrorOfInvoke">
+    <onentry><raise event="end"/></onentry>
+    <transition event="error" target="tooManyErrors"/>
+    <transition event="end" target="aborted"/>
+  </state>
+  <final id="aborted"/><final id="continued"/><final id="noError"/>
+  <final id="wrongError"/><final id="tooManyErrors"/>
+</scxml>"##
+                );
+                let xml = if invoke.is_empty() {
+                    xml
+                } else {
+                    xml.replace(r#"initial="s0""#, r#"initial="invoking""#)
+                };
+                let fsm = scxml_reader::parse_from_xml(xml).unwrap();
+                assert!(
+                    run_test_manual(
+                        content,
+                        &HashMap::new(),
+                        fsm,
+                        &Vec::new(),
+                        #[cfg(feature = "Trace")]
+                        TraceMode::STATES,
+                        5000,
+                        &vec![expected.to_string()],
+                    ),
+                    "{}: '{}{}' shall result in '{}'",
+                    datamodel,
+                    content,
+                    invoke,
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn failing_expressions_raise_one_error() {
+            for content in [
+                "<script>v = nope</script>",
+                "<script>v = nope; v = 2</script>",
+                "<log expr='nope'/>",
+                "<assign location='v' expr='nope'/>",
+                "<foreach array='nope' item='i'><log expr='i'/></foreach>",
+                // Not a collection
+                "<foreach array='v' item='i'><log expr='i'/></foreach>",
+                "<foreach array='true' item='i'/>",
+                // Illegal variable name
+                "<foreach array='[1]' item='1'/>",
+                "<cancel sendidexpr='nope'/>",
+            ] {
+                check(content, "", "error.execution", "true", "aborted");
+            }
+        }
+
+        #[test]
+        fn failing_conditions_raise_one_error() {
+            // The condition is handled as "false".
+            for content in [
+                "<if cond='nope'><raise event='end'/></if>",
+                "<if cond='false'><raise event='end'/>\
+                 <elseif cond='nope'/><raise event='end'/>\
+                 <else/><log expr='v'/></if>",
+            ] {
+                check(content, "", "error.execution", "true", "continued");
+            }
+        }
+
+        #[test]
+        fn failing_send_raises_one_error_with_send_id() {
+            let id = "_event.sendid == 'sid'";
+            for content in [
+                "<send id='sid' event='x' targetexpr='nope'/>",
+                "<send id='sid' eventexpr='nope'/>",
+                "<send id='sid' event='x' typeexpr='nope'/>",
+                "<send id='sid' event='x' delayexpr='nope'/>",
+                "<send id='sid' event='x' type='unknown-type'/>",
+                "<send id='sid' event='x' type='unknown-type' delay='1s'/>",
+                "<send id='sid' event='x' target='illegal target'/>",
+            ] {
+                check(content, "", "error.execution", id, "aborted");
+            }
+        }
+
+        #[test]
+        fn failing_parameters_raise_one_error() {
+            // W3C: The parameter is ignored, the event is sent without it.
+            let content = "<send event='end' target='#_internal'>\
+                <param name='p' expr='nope'/></send>";
+            check(content, "", "error.execution", "true", "aborted");
+        }
+
+        #[test]
+        fn send_to_unknown_session_raises_one_communication_error() {
+            let id = "_event.sendid == 'sid'";
+            for target in [
+                // Session doesn't exist
+                "#_scxml_4711000",
+                // No session was invoked with this id
+                "#_unknownInvokeId",
+                // This session was not invoked and has no parent.
+                "#_parent",
+            ] {
+                let content = format!("<send id='sid' event='x' target='{}'/>", target);
+                check(&content, "", "error.communication", id, "aborted");
+            }
+        }
+
+        #[test]
+        fn failing_invoke_raises_one_error() {
+            for invoke in [
+                "<invoke type='scxml' srcexpr='nope'/>",
+                "<invoke typeexpr='nope'/>",
+                "<invoke type='scxml'><content expr='nope'/></invoke>",
+                // Unsupported type
+                "<invoke type='unknown-type' src='file:test/simple.scxml'/>",
+                "<invoke typeexpr='\"unknown-type\"'/>",
+                // Nothing to invoke
+                "<invoke type='scxml'/>",
+            ] {
+                check("", invoke, "error.execution", "true", "aborted");
+            }
+        }
+
+        #[test]
+        fn not_startable_invoke_raises_one_communication_error() {
+            for invoke in [
+                "<invoke type='scxml' src='file:doesNotExist.scxml'/>",
+                "<invoke type='scxml' src='doesNotExist.scxml'/>",
+                "<invoke type='scxml' src='unknown.extension'/>",
+                "<invoke type='scxml'><content>No SCXML</content></invoke>",
+            ] {
+                check("", invoke, "error.communication", "true", "aborted");
+            }
+        }
+
+        #[test]
+        fn legal_content_raises_no_error() {
+            for content in [
+                "<script/>",
+                "<script>v = [1,2,3,4]</script>",
+                "<log expr='[1,2]'/>",
+                "<foreach array='[]' item='i'/>",
+                "<foreach array='[1,2]' item='i' index='n'><log expr='i + n'/></foreach>",
+                "<script>v = {'a':1}</script><log expr='v'/>",
+                "<send event='x' delay='10s' id='sid'/><cancel sendid='sid'/>",
+            ] {
+                check(content, "", "error", "true", "noError");
+            }
+        }
     }
 }

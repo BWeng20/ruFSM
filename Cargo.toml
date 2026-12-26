@@ -38,7 +38,7 @@ path = "src/lib.rs"
 
 [features]
 default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "ECMAScriptModel"]
-ECMAScriptModel = ["boa_engine", "boa_gc"]
+ECMAScriptModel = ["boa_engine", "boa_gc", "serde_json"]
 RfsmExpressionModel = ["ExpressionEngine"]
 BasicHttpEventIOProcessor = ["ureq", "rocket"]
 yaml-config = ["yaml-rust"]

@@ -66,6 +66,9 @@ pub trait EventIOProcessor: ToAny + Debug + Send {
 
     fn get_copy(&self) -> Box<dyn EventIOProcessor>;
 
+    /// Sends the event to the target.\
+    /// If this fails, the processor has to put the matching error ("error.communication" or
+    /// "error.execution") in the internal queue of the sending session and returns false.
     fn send(&mut self, global: &GlobalDataArc, target: &str, event: Event) -> bool;
 
     fn shutdown(&mut self);
