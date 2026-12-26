@@ -1633,8 +1633,9 @@ impl ReaderState {
         )?;
         let label = attr.get(ATTR_LABEL);
         let expr = attr.get(ATTR_EXPR);
-        if let Some(exprs) = expr {
-            let expression = self.create_source(exprs.as_str());
+        // Both attributes are optional.
+        if label.is_some() || expr.is_some() {
+            let expression = self.create_source(expr.map_or("", |expr| expr.as_str()));
             self.add_executable_content(Box::new(Log::new(&label, expression)))?;
         }
         Ok(())
@@ -2331,6 +2332,26 @@ mod tests {
 
         let transition_id = state.transitions.iterator().next().unwrap();
         assert_eq!(content_len(fsm.transitions[transition_id].content), 1);
+    }
+
+    #[test]
+    fn attributes_of_log_are_optional() {
+        for (attributes, expected) in [
+            ("", 0),
+            ("label='l'", 1),
+            ("expr='1'", 1),
+            ("label='l' expr='1'", 1),
+        ] {
+            // The second element ensures that there is always some content.
+            let fsm = crate::scxml_reader::parse_from_xml(format!(
+                "<scxml><state id='A'><onentry><log {}/><raise event='x'/></onentry></state></scxml>",
+                attributes
+            ))
+            .unwrap();
+            let state = fsm.states.iter().find(|s| s.name == "A").unwrap();
+            let content = &fsm.executableContent[(state.onentry[0] - 1) as usize];
+            assert_eq!(content.len(), expected + 1, "{}", attributes);
+        }
     }
 
     #[test]

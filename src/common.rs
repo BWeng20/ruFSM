@@ -7,10 +7,14 @@ use std::env;
 use std::io::Write;
 #[cfg(feature = "Trace")]
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "Trace")]
 use std::sync::mpsc::Sender;
 #[cfg(any(test, not(feature = "EnvLog")))]
-pub use std::{println as info, println as debug, println as error, println as warn};
+pub use std::{println as info, println as error, println as warn};
+
+#[cfg(any(test, not(feature = "EnvLog")))]
+pub use crate::print_debug as debug;
 
 #[cfg(feature = "EnvLog")]
 use chrono::Local;
@@ -70,6 +74,29 @@ impl ArgOption {
         self.with_value = true;
         self
     }
+}
+
+static DEBUG_OUTPUT: AtomicBool = AtomicBool::new(true);
+
+/// Turns the output of "debug!" on or off for the complete program. By default, it is on.\
+/// Not used if feature "EnvLog" is turned on, as the logger has its own configuration.
+pub fn set_debug_output(enabled: bool) {
+    DEBUG_OUTPUT.store(enabled, Ordering::Relaxed);
+}
+
+/// See [set_debug_output].
+pub fn is_debug_output_enabled() -> bool {
+    DEBUG_OUTPUT.load(Ordering::Relaxed)
+}
+
+/// Implementation of "debug!" without feature "EnvLog", see [set_debug_output].
+#[macro_export]
+macro_rules! print_debug {
+    ($($arg:tt)*) => {
+        if $crate::common::is_debug_output_enabled() {
+            println!($($arg)*);
+        }
+    };
 }
 
 /// Parse program arguments.

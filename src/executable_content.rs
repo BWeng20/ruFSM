@@ -318,13 +318,31 @@ impl Log {
             expression,
         }
     }
+
+    /// Get the label followed by the value, e.g. "label: value".
+    fn get_message(&self, datamodel: &mut dyn Datamodel) -> Result<String, String> {
+        let label = self.label.trim();
+        if self.expression.is_empty() && !label.is_empty() {
+            // There is no value to log.
+            return Ok(label.to_string());
+        }
+        let value = datamodel.execute_expression(&self.expression)?;
+        let value = value.lock().unwrap().to_string();
+        if label.is_empty() {
+            Ok(value)
+        } else {
+            // The label possibly already ends with a ':'.
+            let label = label.strip_suffix(':').unwrap_or(label).trim_end();
+            Ok(format!("{}: {}", label, value))
+        }
+    }
 }
 
 impl ExecutableContent for Log {
     fn execute(&self, datamodel: &mut dyn Datamodel, _fsm: &Fsm) -> bool {
-        match &datamodel.execute_expression(&self.expression) {
-            Ok(msg) => {
-                datamodel.log(msg.lock().unwrap().to_string().as_str());
+        match self.get_message(datamodel) {
+            Ok(message) => {
+                datamodel.log(message.as_str());
                 true
             }
             Err(_msg) => {
@@ -806,8 +824,11 @@ mod tests {
     mod errors {
         use std::collections::HashMap;
 
+        use crate::datamodel::{create_global_data_arc, str_to_source};
+        use crate::executable_content::Log;
+        use crate::fsm::{create_datamodel, Event, ERROR_LIMIT_OPTION};
         use crate::scxml_reader;
-        use crate::test::run_test_manual;
+        use crate::test::{run_test_manual, run_test_manual_with_send};
         #[cfg(feature = "Trace")]
         use crate::tracer::TraceMode;
 
@@ -980,6 +1001,232 @@ mod tests {
             }
         }
 
+        /// Runs the states inside a parent state. The event "check" is sent after 60 ms.
+        /// It has to be handled and the condition has to be true.\
+        /// The number of handled "error.execution" is available as "n".\
+        /// "$DATAMODEL" is replaced by the name of the datamodel.
+        fn check_errors(name: &str, limit: Option<&str>, states: &str, condition: &str) {
+            check_errors_with_events(name, limit, &[], states, condition);
+        }
+
+        /// events - Events that are sent from outside.
+        fn check_errors_with_events(
+            name: &str,
+            limit: Option<&str>,
+            events: &[&str],
+            states: &str,
+            condition: &str,
+        ) {
+            let options: HashMap<&str, String> = limit
+                .iter()
+                .map(|limit| (ERROR_LIMIT_OPTION, limit.to_string()))
+                .collect();
+            for datamodel in DATAMODELS {
+                let states = states.replace("$DATAMODEL", datamodel);
+                let xml = format!(
+                    r##"<scxml initial="p" datamodel="{datamodel}">
+  <datamodel><data id="n" expr="0"/><data id="x" expr="0"/></datamodel>
+  <state id="p" initial="s0">
+    <onentry><send event="check" id="check" delay="60ms"/></onentry>
+    <transition event="check" cond="{condition}" target="pass"/>
+    <transition event="check" target="fail"/>
+    {states}
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                );
+                assert!(
+                    run_test_manual_with_send(
+                        name,
+                        &options,
+                        scxml_reader::parse_from_xml(xml).unwrap(),
+                        &Vec::new(),
+                        #[cfg(feature = "Trace")]
+                        TraceMode::STATES,
+                        2000,
+                        &vec!["pass".to_string()],
+                        |sender| {
+                            for event in events {
+                                sender.send(Box::new(Event::new_simple(event))).unwrap();
+                            }
+                        },
+                    ),
+                    "{}: {}, limit {:?}",
+                    datamodel,
+                    name,
+                    limit
+                );
+            }
+        }
+
+        const COUNT: &str =
+            r##"<transition event="error.execution"><assign location="n" expr="n + 1"/>"##;
+
+        /// Errors that cause new errors must not block the session.
+        #[test]
+        fn endless_errors_are_stopped() {
+            for (name, states) in [
+                (
+                    "condition without event",
+                    format!(
+                        r##"<state id="s0">
+      <transition cond="unknown == 1" target="fail"/>
+      {COUNT}</transition>
+    </state>"##
+                    ),
+                ),
+                (
+                    "condition is checked for the error",
+                    format!(
+                        r##"<state id="s0">
+      <onentry><raise event="start"/></onentry>
+      <transition event="start error" cond="unknown == 1" target="fail"/>
+      {COUNT}</transition>
+    </state>"##
+                    ),
+                ),
+                (
+                    "error handler raises an event",
+                    format!(
+                        r##"<state id="s0">
+      <onentry><raise event="a"/></onentry>
+      <transition event="a" cond="unknown == 1" target="fail"/>
+      {COUNT}<raise event="a"/></transition>
+    </state>"##
+                    ),
+                ),
+                (
+                    "states are changed",
+                    format!(
+                        r##"<state id="s0">
+      <transition cond="unknown == 1" target="fail"/>
+      {}</transition>
+    </state>
+    <state id="s1"><transition target="s0"/></state>"##,
+                        COUNT.replace("<transition ", "<transition target=\"s1\" ")
+                    ),
+                ),
+                (
+                    "error handler fails",
+                    format!(
+                        r##"<state id="s0">
+      <onentry><script>unknown + 1</script></onentry>
+      {COUNT}<if cond="unknown == 1"/></transition>
+    </state>"##
+                    ),
+                ),
+                (
+                    "onentry fails",
+                    format!(
+                        r##"<state id="s0">
+      <onentry><script>unknown + 1</script></onentry>
+      {}</transition>
+    </state>"##,
+                        COUNT.replace("<transition ", "<transition target=\"s0\" ")
+                    ),
+                ),
+                (
+                    "error handler sends an event",
+                    format!(
+                        r##"<state id="s0">
+      <transition cond="unknown == 1" target="fail"/>
+      {COUNT}<send event="a"/></transition>
+    </state>"##
+                    ),
+                ),
+                (
+                    "error handler sends an event later",
+                    format!(
+                        r##"<state id="s0">
+      <transition cond="unknown == 1" target="fail"/>
+      {COUNT}<send event="a" delay="2ms"/></transition>
+    </state>"##
+                    ),
+                ),
+            ] {
+                check_errors(name, None, &states, "n == 10");
+                check_errors(name, Some("3"), &states, "n == 3");
+            }
+        }
+
+        #[test]
+        fn only_errors_without_external_events_are_limited() {
+            let failing = "<onentry><script>unknown + 1</script></onentry>";
+            let many_errors = |count: usize| {
+                format!(
+                    r##"<state id="s0">{}{COUNT}</transition></state>"##,
+                    failing.repeat(count)
+                )
+            };
+            check_errors("less than the limit", None, &many_errors(9), "n == 9");
+            check_errors("the limit", None, &many_errors(10), "n == 10");
+            check_errors("more than the limit", None, &many_errors(25), "n == 10");
+            check_errors("no limit", Some("0"), &many_errors(25), "n == 25");
+            check_errors("higher limit", Some("20"), &many_errors(25), "n == 20");
+
+            // The count starts again with each event from outside.
+            let endless = format!(
+                r##"<state id="s0">
+      <transition cond="unknown == 1" target="fail"/>
+      {COUNT}</transition>
+    </state>"##
+            );
+            check_errors_with_events("outside", None, &["a", "b"], &endless, "n == 30");
+
+            // Without an endless loop it also starts again if the session waits.
+            // The errors are caused by a delayed send or by an event of the session itself.
+            for send in [
+                r##"<send event="e" target="illegal" delay="1ms"/>"##,
+                r##"<send event="a" delay="1ms"/>"##,
+            ] {
+                let repeated = format!(
+                    r##"<state id="s0">
+      <onentry><cancel sendid="check"/>{send}</onentry>
+      <transition event="a"><script>unknown + 1</script></transition>
+      {COUNT}<if cond="n == 12"><send event="check"/><else/>{send}</if></transition>
+    </state>"##
+                );
+                check_errors(send, Some("4"), &repeated, "n == 12");
+            }
+
+            // Other events are not limited, even if they have the same name.
+            let raised = r##"<raise event="error.execution"/><raise event="b"/>"##.repeat(25);
+            let raised_events = format!(
+                r##"<state id="s0"><onentry>{raised}</onentry>
+      {COUNT}</transition>
+      <transition event="b"><assign location="x" expr="x + 1"/></transition>
+    </state>"##
+            );
+            let condition = "n == 25 &amp;&amp; x == 25";
+            check_errors("raised events", None, &raised_events, condition);
+        }
+
+        /// Invoked sessions have the same limit.
+        #[test]
+        fn error_limit_is_used_by_invoked_sessions() {
+            let invoke = format!(
+                r##"<state id="s0">
+      <onentry><cancel sendid="check"/></onentry>
+      <invoke type="scxml"><content>
+        <scxml initial="c" datamodel="$DATAMODEL">
+          <datamodel><data id="n" expr="0"/></datamodel>
+          <state id="c">
+            <onentry><send event="end" delay="10ms"/></onentry>
+            <transition cond="unknown == 1" target="end"/>
+            {COUNT}</transition>
+            <transition event="end" target="end"/>
+          </state>
+          <final id="end"><donedata><param name="n" expr="n"/></donedata></final>
+        </scxml>
+      </content></invoke>
+      <transition event="done.invoke">
+        <assign location="x" expr="_event.data.n"/><send event="check"/>
+      </transition>
+    </state>"##
+            );
+            check_errors("invoked session", Some("4"), &invoke, "x == 4");
+        }
+
         /// The error of a delayed send has to be handled immediately, even if the session waits for
         /// an external event. No other event must be visible.
         #[test]
@@ -1026,11 +1273,42 @@ mod tests {
         }
 
         #[test]
+        fn log_contains_label_and_value() {
+            for name in DATAMODELS {
+                let global_data = create_global_data_arc(
+                    #[cfg(feature = "Trace")]
+                    TraceMode::NONE,
+                );
+                let mut datamodel = create_datamodel(name, global_data, &HashMap::new());
+                for (label, expression, expected) in [
+                    ("", "'pass'", "pass"),
+                    ("Outcome", "'pass'", "Outcome: pass"),
+                    ("Outcome", "3 + 4", "Outcome: 7"),
+                    // Labels of the W3C tests.
+                    ("type is ", "'x'", "type is: x"),
+                    ("value of Var 1 is: ", "1", "value of Var 1 is: 1"),
+                    ("a:b", "1", "a:b: 1"),
+                    ("Outcome", "''", "Outcome: "),
+                    ("only label ", "", "only label"),
+                    ("only label:", "", "only label:"),
+                ] {
+                    let log = Log::new(&Some(&label.to_string()), str_to_source(expression));
+                    let message = log.get_message(datamodel.as_mut());
+                    assert_eq!(message, Ok(expected.to_string()), "{}", name);
+                }
+                let log = Log::new(&Some(&"label".to_string()), str_to_source("unknown"));
+                assert!(log.get_message(datamodel.as_mut()).is_err(), "{}", name);
+            }
+        }
+
+        #[test]
         fn legal_content_raises_no_error() {
             for content in [
                 "<script/>",
                 "<script>v = [1,2,3,4]</script>",
                 "<log expr='[1,2]'/>",
+                "<log label='only label'/>",
+                "<log label='only label' expr=''/>",
                 "<foreach array='[]' item='i'/>",
                 "<foreach array='[1,2]' item='i' index='n'><log expr='i + n'/></foreach>",
                 "<script>v = {'a':1}</script><log expr='v'/>",

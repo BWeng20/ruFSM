@@ -7,11 +7,13 @@ use crate::actions::{Action, ActionWrapper};
 #[cfg(feature = "Debug")]
 use crate::common::debug;
 use crate::common::{error, info};
+use crate::datamodel::expression_functions::add_functions_to_wrapper;
 use crate::datamodel::{
-    create_data_arc, data_to_string, str_to_source, Data, DataArc, Datamodel, DatamodelFactory,
-    GlobalDataArc, SourceCode, EVENT_VARIABLE_FIELD_DATA, EVENT_VARIABLE_FIELD_INVOKE_ID,
-    EVENT_VARIABLE_FIELD_NAME, EVENT_VARIABLE_FIELD_ORIGIN, EVENT_VARIABLE_FIELD_ORIGIN_TYPE,
-    EVENT_VARIABLE_FIELD_SEND_ID, EVENT_VARIABLE_FIELD_TYPE, EVENT_VARIABLE_NAME,
+    create_data_arc, data_to_string, integer_overflow, str_to_source, Data, DataArc, Datamodel,
+    DatamodelFactory, GlobalDataArc, SourceCode, EVENT_VARIABLE_FIELD_DATA,
+    EVENT_VARIABLE_FIELD_INVOKE_ID, EVENT_VARIABLE_FIELD_NAME, EVENT_VARIABLE_FIELD_ORIGIN,
+    EVENT_VARIABLE_FIELD_ORIGIN_TYPE, EVENT_VARIABLE_FIELD_SEND_ID, EVENT_VARIABLE_FIELD_TYPE,
+    EVENT_VARIABLE_NAME,
 };
 use crate::event_io_processor::SYS_IO_PROCESSORS;
 use crate::expression_engine::expressions::{
@@ -38,14 +40,25 @@ impl RFsmExpressionDatamodel {
         }
     }
 
-    fn compile(&mut self, source: &SourceCode) -> Result<Box<dyn Expression>, String> {
+    /// Get the expression for the source.\
+    /// is_condition - True if the source is used as condition and must not contain assignments.
+    fn compile(
+        &mut self,
+        source: &SourceCode,
+        is_condition: bool,
+    ) -> Result<Box<dyn Expression>, String> {
+        let parse = if is_condition {
+            ExpressionParser::parse_condition
+        } else {
+            ExpressionParser::parse
+        };
         if source.source_id == 0 {
-            ExpressionParser::parse(source.source.clone())
+            parse(source.source.clone())
         } else {
             let compiled = self.compilations.get(&source.source_id);
             match compiled {
                 None => {
-                    let expression = ExpressionParser::parse(source.source.clone())?;
+                    let expression = parse(source.source.clone())?;
                     self.compilations
                         .insert(source.source_id, expression.get_copy());
                     Ok(expression)
@@ -73,7 +86,7 @@ impl RFsmExpressionDatamodel {
             | Data::None()
             | Data::Double(_) => Ok(Box::new(ExpressionConstant::new(data.clone()))),
             Data::Error(err) => Err(err.clone()),
-            Data::Source(source) => self.compile(source),
+            Data::Source(source) => self.compile(source, false),
         }
     }
 
@@ -96,7 +109,10 @@ impl RFsmExpressionDatamodel {
                 let r = match ex {
                     Ok(_) => true,
                     Err(error) => {
-                        self.log(format!("Can't assign {:?}: {}.", expression, error).as_str());
+                        self.log(
+                            format!("Can't assign {}={}: {}", left_expr, right_expr, error)
+                                .as_str(),
+                        );
                         false
                     }
                 };
@@ -124,8 +140,12 @@ impl RFsmExpressionDatamodel {
 
     /// Executes the source. The result is always a copy, so that it can be stored and modified
     /// without affecting any variable.
-    fn execute_internal_source(&mut self, source: &SourceCode) -> Result<DataArc, String> {
-        let parser_result = self.compile(source);
+    fn execute_internal_source(
+        &mut self,
+        source: &SourceCode,
+        is_condition: bool,
+    ) -> Result<DataArc, String> {
+        let parser_result = self.compile(source, is_condition);
         match parser_result {
             Ok(expression) => {
                 let result = expression.execute(&mut self.global_data.lock().unwrap(), false);
@@ -146,13 +166,17 @@ impl RFsmExpressionDatamodel {
                     }
                 }
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                let msg = format!("Script Error: {} => {}", source, err);
+                error!("{}", msg);
+                Err(msg)
+            }
         }
     }
 
-    fn execute_internal(&mut self, script: &Data) -> Result<DataArc, String> {
+    fn execute_internal(&mut self, script: &Data, is_condition: bool) -> Result<DataArc, String> {
         if let Data::Source(source) = script {
-            self.execute_internal_source(source)
+            self.execute_internal_source(source, is_condition)
         } else {
             Ok(create_data_arc(script.clone()))
         }
@@ -165,17 +189,20 @@ impl RFsmExpressionDatamodel {
         actions.add_action("abs", Box::new(AbsAction {}));
         actions.add_action("toString", Box::new(ToStringAction {}));
         actions.add_action("log", Box::new(LogAction {}));
+        add_functions_to_wrapper(actions);
     }
 
     pub fn add_internal_fsm_functions(&mut self, fsm: &mut Fsm) {
         let mut guard = self.global_data.lock().unwrap();
-        Self::add_internal_functions_to_wrapper(&mut guard.actions);
-        guard.actions.add_action("In", Box::new(InAction::new(fsm)));
+        Self::add_internal_functions_to_wrapper(&mut guard.internal_functions);
+        guard
+            .internal_functions
+            .add_action("In", Box::new(InAction::new(fsm)));
     }
 
     fn resolve_source_data(&mut self, data: &Data) -> Result<DataArc, String> {
         if let Data::Source(_) = &data {
-            self.execute_internal(data)
+            self.execute_internal(data, false)
         } else {
             Ok(create_data_arc(data.clone()))
         }
@@ -325,7 +352,10 @@ impl Action for AbsAction {
     fn execute(&self, arguments: &[Data], _global: &GlobalData) -> Result<Data, String> {
         if arguments.len() == 1 {
             match &arguments[0] {
-                Data::Integer(value) => Ok(Data::Integer(value.saturating_abs())),
+                Data::Integer(value) => match value.checked_abs() {
+                    Some(result) => Ok(Data::Integer(result)),
+                    None => Err(integer_overflow("abs")),
+                },
                 Data::Double(value) => Ok(Data::Double(value.abs())),
                 _ => Err("Wrong argument type for 'abs'.".to_string()),
             }
@@ -420,7 +450,7 @@ impl Datamodel for RFsmExpressionDatamodel {
                 if let Data::Source(src) = value.lock().unwrap().deref() {
                     if !src.is_empty() {
                         // The data from state-data needs to be evaluated
-                        let rs = self.execute_internal_source(src);
+                        let rs = self.execute_internal_source(src, false);
                         let data_lock = &mut self.global_data.lock().unwrap();
                         match rs {
                             Ok(val) => {
@@ -552,7 +582,7 @@ impl Datamodel for RFsmExpressionDatamodel {
     }
 
     fn get_by_location(&mut self, location: &str) -> Result<DataArc, String> {
-        match self.execute_internal(&str_to_source(location)) {
+        match self.execute_internal(&str_to_source(location), false) {
             Err(msg) => {
                 self.internal_error_execution();
                 Err(msg)
@@ -564,7 +594,7 @@ impl Datamodel for RFsmExpressionDatamodel {
     fn clear(&mut self) {}
 
     fn execute(&mut self, script: &Data) -> Result<DataArc, String> {
-        let r = self.execute_internal(script)?;
+        let r = self.execute_internal(script, false)?;
         if let Data::Error(err) = r.lock().unwrap().deref() {
             return Err(err.clone());
         }
@@ -580,7 +610,7 @@ impl Datamodel for RFsmExpressionDatamodel {
     ) -> bool {
         #[cfg(feature = "Debug")]
         debug!("ForEach: array: {}", array_expression);
-        let data = self.execute_internal(array_expression);
+        let data = self.execute_internal(array_expression, false);
         match data {
             Ok(r) => {
                 let items: Vec<DataArc> = match r.lock().unwrap().deref() {
@@ -628,7 +658,8 @@ impl Datamodel for RFsmExpressionDatamodel {
         //  3. If argument is an Object and argument has an [[IsHTMLDDA]] internal slot, return false.
         //     Remark: we have no such thing here.
         //  4. Return true.
-        let r = match self.execute_internal(script) {
+        // W3C also says that conditions must not have side effects, so assignments are rejected.
+        let r = match self.execute_internal(script, true) {
             Ok(val) => match val.arc.lock().unwrap().deref() {
                 Data::Integer(v) => Ok(*v != 0),
                 Data::Double(v) => Ok(!(v.is_nan() || *v == 0f64)),
@@ -664,14 +695,15 @@ impl Datamodel for RFsmExpressionDatamodel {
 mod tests {
     use std::collections::HashMap;
 
+    use crate::actions::Action;
     use crate::common::init_logging;
     use crate::datamodel::expression_engine::RFsmExpressionDatamodel;
     use crate::datamodel::{
-        create_data_arc, create_global_data_arc, str_to_source, Data, Datamodel,
+        create_data_arc, create_global_data_arc, str_to_source, Data, Datamodel, SourceCode,
     };
     use crate::expression_engine::expressions::ExpressionResult;
     use crate::expression_engine::parser::ExpressionParser;
-    use crate::fsm::{CommonContent, Event, Fsm, ParamPair, Parameter};
+    use crate::fsm::{CommonContent, Event, Fsm, GlobalData, ParamPair, Parameter};
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
 
@@ -791,7 +823,7 @@ mod tests {
         let rs =
             ExpressionParser::execute_str("abs(-9223372036854775808)", &mut gd.lock().unwrap());
 
-        assert_eq!(rs, Ok(create_data_arc(Data::Integer(i64::MAX))));
+        assert_eq!(rs, Err("Integer overflow in 'abs'".to_string()));
     }
 
     #[test]
@@ -830,6 +862,74 @@ mod tests {
         }
     }
 
+    /// Action to check which one is used.
+    #[derive(Clone)]
+    struct CustomAction {}
+
+    impl Action for CustomAction {
+        fn execute(&self, _arguments: &[Data], _global: &GlobalData) -> Result<Data, String> {
+            Ok(Data::String("custom".to_string()))
+        }
+
+        fn get_copy(&self) -> Box<dyn Action> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn custom_actions_replace_internal_functions() {
+        let mut ec = create_datamodel_with_event();
+        let mut actions = ec.global_data.lock().unwrap().actions.get_copy();
+        for name in ["myAction", "length"] {
+            actions.add_action(name, Box::new(CustomAction {}));
+        }
+        for condition in [
+            "myAction() == 'custom'",
+            "length('a') == 'custom'",
+            "abs(-1) == 1",
+            "In('unknown') == false",
+        ] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
+        assert!(ec.execute(&str_to_source("unknownAction()")).is_err());
+        // Invoked sessions use the same actions, but possibly some other datamodel.
+        assert_eq!(actions.lock().len(), 2);
+    }
+
+    /// Each session has its own states.
+    #[test]
+    #[cfg(feature = "xml")]
+    fn in_works_after_a_session_was_invoked() {
+        let xml = "<scxml initial='a' datamodel='rfsm-expression'>
+  <state id='a'>
+    <invoke type='scxml'><content>
+      <scxml initial='x' datamodel='rfsm-expression'>
+        <state id='x'>
+          <transition cond=\"In('x') and not In('a')\" target='y'/>
+        </state>
+        <state id='y'>
+          <onentry><send event='ready' target='#_parent'/></onentry>
+        </state>
+      </scxml>
+    </content></invoke>
+    <transition event='ready' cond=\"In('a') and not In('y')\" target='pass'/>
+    <transition event='ready' target='fail'/>
+  </state>
+  <final id='pass'/><final id='fail'/>
+</scxml>";
+        assert!(crate::test::run_test_manual(
+            "in_works_after_a_session_was_invoked",
+            &HashMap::new(),
+            crate::scxml_reader::parse_from_xml(xml.to_string()).unwrap(),
+            &Vec::new(),
+            #[cfg(feature = "Trace")]
+            TraceMode::STATES,
+            2000,
+            &vec!["pass".to_string()],
+        ));
+    }
+
     /// Creates a datamodel with system variables and the event data
     /// `{'m': {'k': 1}, 'list': [1,2]}`.
     fn create_datamodel_with_event() -> RFsmExpressionDatamodel {
@@ -846,6 +946,169 @@ mod tests {
         ]);
         ec.set_event(&event);
         ec
+    }
+
+    #[test]
+    fn conditions_reject_assignments() {
+        let mut ec = create_datamodel_with_event();
+        execute_all(&mut ec, "a ?= 5");
+        for condition in [
+            "a = 1",
+            "a ?= 1",
+            "b ?= 1",
+            "a == 5 & (a = 1)",
+            "a == 1 & (a = 1)",
+            "length([a = 1]) == 1",
+            "a = 1; true",
+        ] {
+            for source_id in [0, 4711] {
+                let source = Data::Source(SourceCode::new(condition, source_id));
+                // The second time the source could be in the cache.
+                for _ in 0..2 {
+                    let error = ec.execute_condition(&source).unwrap_err();
+                    assert!(
+                        error.contains("Illegal assignment in condition"),
+                        "'{}' results in {}",
+                        condition,
+                        error
+                    );
+                }
+            }
+        }
+        for condition in ["a == 5", "!isDefined(b)", "a <= 5 & a >= 5 & a != 4"] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
+        // Outside of conditions nothing changes.
+        execute_all(&mut ec, "a = 1; b ?= (a = 2)");
+    }
+
+    #[test]
+    fn syntax_errors_contain_source_and_reason() {
+        let mut ec = create_datamodel_with_event();
+        let expected = "Script Error: a b => Operator expected before 'b' at column 3";
+        let source = str_to_source("a b");
+        assert_eq!(ec.execute(&source).unwrap_err(), expected);
+        assert_eq!(ec.execute_expression(&source).unwrap_err(), expected);
+        assert_eq!(ec.execute_condition(&source).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn integer_overflow_is_an_error() {
+        let mut ec = create_datamodel_with_event();
+        execute_all(
+            &mut ec,
+            "max ?= 9223372036854775807; min ?= -9223372036854775808",
+        );
+        for (expression, operator) in [
+            ("max + 1", "+"),
+            ("min + -1", "+"),
+            ("min - 1", "-"),
+            ("0 - min", "-"),
+            ("-min", "-"),
+            ("max * 2", "*"),
+            ("min * -1", "*"),
+            ("min.abs()", "abs"),
+        ] {
+            let error = ec.execute(&str_to_source(expression)).unwrap_err();
+            let expected = format!("Integer overflow in '{}'", operator);
+            assert!(
+                error.contains(&expected),
+                "{} results in {}",
+                expression,
+                error
+            );
+        }
+        for condition in [
+            "max - 1 + 1 == max",
+            "min + 1 - 1 == min",
+            "-max - 1 == min",
+            "max * -1 == min + 1",
+            "min % -1 == 0",
+            "abs(min + 1) == max",
+            // Doubles have a larger range.
+            "max * 2.0 > 1.8e19",
+            "max + 1.0 > 9.2e18",
+        ] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
+    }
+
+    /// A failed operand must not be compared like a value.
+    #[test]
+    fn errors_of_operands_are_reported() {
+        let mut ec = create_datamodel_with_event();
+        for expression in [
+            "9223372036854775807 + 1 == 5",
+            "9223372036854775807 + 1 != 5",
+            "5 != 9223372036854775807 * 2",
+            "true + false == false",
+            "5 / 0 == 1",
+            "1 != 5 % 0",
+            "'a' * 2 == null + 1",
+            "!('a' < 1 == true)",
+            "5 / 0 == 1 | true",
+            "true & 5 / 0 != 1",
+            "[5 / 0 == 1]",
+            "result ?= 5 / 0",
+        ] {
+            let source = str_to_source(expression);
+            let rs = ec.execute(&source);
+            assert!(rs.is_err(), "{} results in {:?}", expression, rs);
+            let rs = ec.execute_condition(&source);
+            assert!(rs.is_err(), "Condition {} results in {:?}", expression, rs);
+        }
+        for condition in [
+            "!isDefined(result)",
+            "true | 5 / 0 == 1",
+            "(false & 5 / 0 == 1) == false",
+            "!isDefined(5 / 0 == 1)",
+            "default(5 / 0 != 1, 'x') == 'x'",
+        ] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
+    }
+
+    #[test]
+    fn booleans_can_not_be_added() {
+        let mut ec = create_datamodel_with_event();
+        for expression in ["true + false", "true + true", "true + 1", "1 + false"] {
+            let error = ec.execute(&str_to_source(expression)).unwrap_err();
+            assert!(
+                error.contains("Wrong argument types for '+'"),
+                "{} results in {}",
+                expression,
+                error
+            );
+        }
+        for condition in ["'is ' + true == 'is true'", "[1] + true == [1,true]"] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
+    }
+
+    #[test]
+    fn errors_in_arrays_and_maps_are_reported() {
+        let mut ec = create_datamodel_with_event();
+        for script in [
+            "[null + 1]",
+            "[1, '5' * 2]",
+            "[[1, [null + 1]]]",
+            "{'k': null + 1}",
+            "{(null + 1): 1}",
+            "[{'k': [null + 1]}]",
+            "x ?= [null + 1]",
+            "[null + 1].length()",
+        ] {
+            let rs = ec.execute(&str_to_source(script));
+            assert!(rs.is_err(), "'{}' results in {:?}", script, rs);
+        }
+        for condition in ["!isDefined(x)", "!isDefined([null + 1])"] {
+            let rs = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(rs, Ok(true), "{}", condition);
+        }
     }
 
     fn assert_system_variables_unchanged(ec: &mut RFsmExpressionDatamodel, hint: &str) {
@@ -870,6 +1133,8 @@ mod tests {
     #[test]
     fn system_variables_are_read_only() {
         let mut ec = create_datamodel_with_event();
+        // There is no session that handles the errors.
+        ec.global_data.lock().unwrap().error_limit = 0;
         for location in [
             "_sessionid",
             "_event",

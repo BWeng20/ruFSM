@@ -27,6 +27,8 @@ pub mod ecma_script;
 
 #[cfg(feature = "RfsmExpressionModel")]
 pub mod expression_engine;
+#[cfg(feature = "RfsmExpressionModel")]
+mod expression_functions;
 
 /// Gets the global data store from datamodel.
 macro_rules! get_global {
@@ -639,7 +641,7 @@ pub fn operation_plus(left: &Data, right: &Data) -> Data {
             (Data::Double(d1), Data::Double(d2)) => Data::Double(d1 + d2),
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) + d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double(d1 + (*d2 as f64)),
-            (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_add(*i2)),
+            (Data::Integer(i1), Data::Integer(i2)) => integer_result(i1.checked_add(*i2), "+"),
             _ => Data::Error("Wrong argument types for '+'".to_string()),
         }
     } else {
@@ -680,10 +682,23 @@ pub fn operation_plus(left: &Data, right: &Data) -> Data {
                 m1_copy.extend(m2.clone());
                 Data::Map(m1_copy)
             }
-            (Data::Boolean(b1), Data::Boolean(b2)) => Data::Boolean(*b1 && *b2),
             _ => Data::Error("Wrong argument types for '+'".to_string()),
         }
     }
+}
+
+/// Creates the result of an integer operation.\
+/// value - None if the result is out of range.
+fn integer_result(value: Option<i64>, operator: &str) -> Data {
+    match value {
+        Some(value) => Data::Integer(value),
+        None => Data::Error(integer_overflow(operator)),
+    }
+}
+
+/// Message for integer operations with a result that is out of range.
+pub(crate) fn integer_overflow(operator: &str) -> String {
+    format!("Integer overflow in '{}'", operator)
 }
 
 /// Implements a "&" operation on Data items.
@@ -711,7 +726,7 @@ pub fn operation_minus(left: &Data, right: &Data) -> Data {
             (Data::Double(d1), Data::Double(d2)) => Data::Double(d1 - d2),
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) - d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double(d1 - (*d2 as f64)),
-            (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_sub(*i2)),
+            (Data::Integer(i1), Data::Integer(i2)) => integer_result(i1.checked_sub(*i2), "-"),
             _ => Data::Error("Wrong argument types for '-'".to_string()),
         }
     } else {
@@ -726,7 +741,7 @@ pub fn operation_multiply(left: &Data, right: &Data) -> Data {
             (Data::Double(d1), Data::Double(d2)) => Data::Double(d1 * d2),
             (Data::Integer(d1), Data::Double(d2)) => Data::Double((*d1 as f64) * d2),
             (Data::Double(d1), Data::Integer(d2)) => Data::Double((*d1) * (*d2 as f64)),
-            (Data::Integer(i1), Data::Integer(i2)) => Data::Integer(i1.saturating_mul(*i2)),
+            (Data::Integer(i1), Data::Integer(i2)) => integer_result(i1.checked_mul(*i2), "*"),
             _ => Data::Error("Wrong argument types for '*'".to_string()),
         }
     } else {
@@ -962,6 +977,33 @@ pub fn str_to_source(str: &str) -> Data {
 }
 
 /// Tries to convert the numeric data to an integer value.
+/// Converts a JSON value.\
+/// max_integer - Integers with a larger absolute value are converted to a double.
+#[cfg(any(feature = "ECMAScriptModel", feature = "RfsmExpressionModel"))]
+pub(crate) fn json_to_data(value: serde_json::Value, max_integer: u64) -> Data {
+    match value {
+        serde_json::Value::Null => Data::Null(),
+        serde_json::Value::Bool(b) => Data::Boolean(b),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) if i.unsigned_abs() <= max_integer => Data::Integer(i),
+            _ => Data::Double(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        serde_json::Value::String(s) => Data::String(s),
+        serde_json::Value::Array(array) => Data::Array(
+            array
+                .into_iter()
+                .map(|item| create_data_arc(json_to_data(item, max_integer)))
+                .collect(),
+        ),
+        serde_json::Value::Object(object) => Data::Map(
+            object
+                .into_iter()
+                .map(|(key, item)| (key, create_data_arc(json_to_data(item, max_integer))))
+                .collect(),
+        ),
+    }
+}
+
 pub fn numeric_to_integer(data: &Data) -> Option<i64> {
     match data {
         Data::Integer(value) => Some(*value),

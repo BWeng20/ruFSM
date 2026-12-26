@@ -25,7 +25,7 @@ use timer::Guard;
 use crate::actions::{Action, ActionWrapper};
 #[cfg(feature = "Debug")]
 use crate::common::debug;
-use crate::common::error;
+use crate::common::{error, ArgOption};
 #[cfg(feature = "ECMAScriptModel")]
 use crate::datamodel::ecma_script::ECMAScriptDatamodelFactory;
 #[cfg(feature = "ECMAScriptModel")]
@@ -71,6 +71,35 @@ pub const EVENT_CANCEL_SESSION: &str = "error.platform.cancel";
 /// Platform specific signal to a session that waits for an external event, see [GlobalData::wake_up].\
 /// Not visible for the document.
 pub const EVENT_WAKE_UP: &str = "error.platform.wakeup";
+
+/// W3C: Indicates that an error internal to the execution of the document has occurred.
+pub const EVENT_ERROR_EXECUTION: &str = "error.execution";
+
+/// Option for the maximum number of "error.execution" events that are raised by the platform before
+/// the session waits for the next external event. Further ones are ignored until the session
+/// handles an event from outside, 0 means no limit.\
+/// Without a limit, errors that cause new errors would block the session forever, e.g. a failing
+/// condition of a transition without event or an error handler that fails itself.
+pub const ERROR_LIMIT_OPTION: &str = "error:limit";
+
+pub static ERROR_LIMIT_ARGUMENT: ArgOption = ArgOption {
+    name: ERROR_LIMIT_OPTION,
+    with_value: true,
+    required: false,
+};
+
+/// Used if [ERROR_LIMIT_OPTION] is not set.
+pub const DEFAULT_ERROR_LIMIT: u32 = 10;
+
+/// Parses the value of [ERROR_LIMIT_OPTION].
+pub fn parse_error_limit(value: &str) -> Result<u32, String> {
+    value.trim().parse::<u32>().map_err(|_| {
+        format!(
+            "Illegal value '{}' for option '{}', a number of errors is expected",
+            value, ERROR_LIMIT_OPTION
+        )
+    })
+}
 pub const EVENT_DONE_INVOKE_PREFIX: &str = "done.invoke.";
 
 pub static PLATFORM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -147,18 +176,22 @@ pub fn start_fsm_with_data_and_finish_mode(
         }
     }
 
-    let options = {
+    let (options, error_limit) = {
         let mut execute_state = executor.state.lock().unwrap();
 
         execute_state.sessions.insert(session_id, session.clone());
 
-        execute_state.datamodel_options.clone()
+        (
+            execute_state.datamodel_options.clone(),
+            execute_state.error_limit,
+        )
     };
 
     let global_data = session.global_data.clone();
     {
         let mut gc = global_data.lock().unwrap();
         gc.actions = actions;
+        gc.error_limit = error_limit;
         // Never lock a processor while the executor state is locked: Processors need the state to
         // send events, so this would result in a deadlock.
         let processors = executor.state.lock().unwrap().processors.clone();
@@ -870,7 +903,7 @@ impl Event {
     /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
     pub fn error_execution_with_event(event: &Event) -> Event {
         Event {
-            name: "error.execution".to_string(),
+            name: EVENT_ERROR_EXECUTION.to_string(),
             etype: EventType::platform,
             sendid: event.sendid.clone(),
             origin: event.origin.clone(),
@@ -885,7 +918,7 @@ impl Event {
     /// W3C: Indicates that an error internal to the execution of the document has occurred, such as one arising from expression evaluation.
     pub fn error_execution(send_id: &Option<String>, invoke_id: &Option<InvokeId>) -> Event {
         Event {
-            name: "error.execution".to_string(),
+            name: EVENT_ERROR_EXECUTION.to_string(),
             etype: EventType::platform,
             sendid: send_id.clone(),
             origin: None,
@@ -1077,13 +1110,23 @@ pub struct Parameter {
 pub struct GlobalData {
     pub source: Option<String>,
     pub executor: Option<Box<FsmExecutor>>,
+    /// Custom actions. Shared with the invoked sessions.
     pub actions: ActionWrapper,
+    /// Internal functions of the datamodel. In contrast to [actions](GlobalData::actions) not shared
+    /// with other sessions, as they can depend on the session (e.g. "In") or on the datamodel.
+    pub(crate) internal_functions: ActionWrapper,
     pub configuration: OrderedSet<StateId>,
     pub statesToInvoke: OrderedSet<StateId>,
     pub historyValue: HashTable<StateId, OrderedSet<StateId>>,
     pub running: bool,
 
     pub(crate) internalQueue: Queue<Event>,
+
+    /// See [ERROR_LIMIT_OPTION].
+    pub error_limit: u32,
+
+    /// Number of errors since the session waited for an external event.
+    error_count: u64,
 
     pub externalQueue: BlockingQueue<Box<Event>>,
 
@@ -1127,11 +1170,14 @@ impl GlobalData {
             source: None,
             executor: None,
             actions: ActionWrapper::new(),
+            internal_functions: ActionWrapper::new(),
             configuration: OrderedSet::new(),
             historyValue: HashTable::new(),
             running: false,
             statesToInvoke: OrderedSet::new(),
             internalQueue: Queue::new(),
+            error_limit: DEFAULT_ERROR_LIMIT,
+            error_count: 0,
             externalQueue: BlockingQueue::new(),
             child_sessions: HashMap::new(),
             caller_invoke_id: None,
@@ -1150,10 +1196,59 @@ impl GlobalData {
         g
     }
 
+    /// Executes the custom action or, if there is none with this name, the internal function of the
+    /// datamodel.
+    pub fn execute_action(&self, name: &str, arguments: &[Data]) -> Result<Data, String> {
+        let is_custom = self.actions.lock().contains_key(name);
+        let actions = if is_custom {
+            &self.actions
+        } else {
+            &self.internal_functions
+        };
+        actions.execute(name, arguments, self)
+    }
+
+    /// Adds the event to the internal queue.\
+    /// The number of "error.execution" events is limited, see [ERROR_LIMIT_OPTION].
     pub fn enqueue_internal(&mut self, event: Event) {
+        if event.etype == EventType::platform
+            && event.name.eq(EVENT_ERROR_EXECUTION)
+            && self.error_limit > 0
+        {
+            let limit = u64::from(self.error_limit);
+            self.error_count += 1;
+            if self.error_count > limit {
+                if self.error_count == limit + 1 {
+                    error!(
+                        "Session {}: more than {} '{}' events, possibly an endless loop. Further ones are \
+                        ignored until the session handles an event from outside (see option '{}').",
+                        self.session_id, limit, EVENT_ERROR_EXECUTION, ERROR_LIMIT_OPTION
+                    );
+                }
+                return;
+            }
+        }
         #[cfg(feature = "Trace_Event")]
         self.tracer.event_internal_sent(self.session_id, &event);
         self.internalQueue.enqueue(event);
+    }
+
+    /// Restarts the count of errors, see [ERROR_LIMIT_OPTION].\
+    /// Has to be called without an event if the session starts to wait for external events, and
+    /// with each external event.\
+    /// If the limit was exceeded, the event has to come from outside. An error handler possibly sent
+    /// events to its own session, they would start the endless loop again.
+    fn restart_error_count(&mut self, external_event: Option<&Event>) {
+        if self.error_count == 0 {
+            return;
+        }
+        let is_from_outside = external_event.is_some_and(|event| {
+            let own_location = format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, self.session_id);
+            event.origin.as_ref() != Some(&own_location)
+        });
+        if is_from_outside || self.error_count <= u64::from(self.error_limit) {
+            self.error_count = 0;
+        }
     }
 
     /// Ensures that the session handles the events in the internal queue.\
@@ -1703,6 +1798,7 @@ impl Fsm {
                     if !global_lock.internalQueue.isEmpty() {
                         continue;
                     }
+                    global_lock.restart_error_count(None);
                     global_lock.externalQueue.receiver.clone()
                 };
 
@@ -1794,6 +1890,7 @@ impl Fsm {
                 };
             }
             datamodel.set_event(&externalEvent);
+            get_global!(datamodel).restart_error_count(Some(&externalEvent));
             for finalizeContentId in toFinalize {
                 // applyFinalize
                 self.executeContent(datamodel, finalizeContentId);

@@ -23,7 +23,7 @@ The main functional feature switches of the project:
 |---------------------------|-----------------------------------------------------------------------------------------------------------------|------------------------|-------------------------------------------|
 | ECMAScriptModel           | Adds an ECMAScript datamodel implementation.                                                                    | boa_engine, serde_json | + ~ 10.25 MiB                              |
 | xml                       | Enables reading SCXML (XML) files.                                                                              | quick-xml, ureq, url   | + ~ 2.07 MiB                               |
-| RfsmExpressionModel       | Adds a datamodel implementation based on the internal Expression Engine.                                        |                        | + ~ 0.09 MiB                               |
+| RfsmExpressionModel       | Adds a datamodel implementation based on the internal Expression Engine.                                        | serde_json             | + ~ 0.17 MiB                               |
 | serializer                | Support for reading/writing FSMs in a binary property format – as an alternative to XML.                        |                        | + ~ 0.1 MiB                                |
 | BasicHttpEventIOProcessor | Adds an implementation of BasicHttpEventIOProcessor.                                                            | rocket, ureq, serde_json | + ~ 4.97 MiB                               |
 | json-config               | The test tool can read configurations in JSON.                                                                  | serde_json             | + ~ 0.003 MiB                              |
@@ -34,6 +34,10 @@ The main functional feature switches of the project:
 
 With `BasicHttpEventIOProcessor` the `fsm` tool supports the option `-http:timeout <seconds>`. It limits the time to send an event by HTTP, including the time to wait for the answer.
 The default is 10 seconds, 0 means no limit. If the time is exceeded, the sending session gets `error.communication`.
+
+The option `-error:limit <number>` of the `fsm` tool limits the number of `error.execution` events that a session gets before it waits for the next external event.
+The default is 10, 0 means no limit. This stops endless loops, e.g. if an error handler fails itself. If the limit is exceeded, a warning is logged and further errors are ignored until the session handles an event from outside.
+In your own programs, use `FsmExecutor::set_global_options_from_arguments` with `"error:limit"`.
 
 A minimal feature set for an MVP:
 
@@ -144,4 +148,5 @@ For the detailed test process see [Test Readme](test/w3c/README.md) and for the 
 > ### Not conformant or not implemented features of the W3C recommendation
 >
 > + XML inside &lt;content> is not handled according to _[content_and_namespaces](doc/W3C_SCXML_2024_07_13/index.html#content_and_namespaces)_. The content inside &lt;content> is not interpreted and send to the receiver unmodified.
+> + The number of _error.execution_ events without waiting for an external event is limited (by default 10, see option `-error:limit`). According to W3C, errors that cause new errors are an endless loop.
 > + BasicHTTP Event I/O processor doesn't set the '_event.raw' member, that is needed for optional tests 178, 509, 519, 520 and 534.

@@ -7,8 +7,8 @@ use std::ops::{Deref, DerefMut};
 #[cfg(feature = "Debug")]
 use crate::common::debug;
 use crate::datamodel::{
-    create_data_arc, data_to_string, numeric_to_integer, operation_and, operation_divide,
-    operation_equal, operation_greater, operation_greater_equal, operation_less,
+    create_data_arc, data_to_string, integer_overflow, numeric_to_integer, operation_and,
+    operation_divide, operation_equal, operation_greater, operation_greater_equal, operation_less,
     operation_less_equal, operation_minus, operation_modulus, operation_multiply,
     operation_not_equal, operation_or, operation_plus, Data, DataArc, GlobalDataLock, ToAny,
 };
@@ -39,6 +39,19 @@ fn take_data(value: DataArc) -> Data {
     data
 }
 
+/// Executes a part of an expression. Errors must not become part of the result.
+fn execute_part(
+    expression: &dyn Expression,
+    context: &mut GlobalDataLock,
+    allow_undefined: bool,
+) -> ExpressionResult {
+    let result = expression.execute(context, allow_undefined)?;
+    if let Data::Error(err) = result.lock().unwrap().deref() {
+        return Err(err.clone());
+    }
+    Ok(result)
+}
+
 /// Get a complete copy of the data to store it.
 fn copy_data(value: &DataArc) -> Data {
     let copy = value.deep_copy();
@@ -61,14 +74,7 @@ impl Expression for ExpressionArray {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
         let mut v = Vec::with_capacity(self.array.len());
         for item in &self.array {
-            match item.execute(context, allow_undefined) {
-                Err(err) => {
-                    return Err(err);
-                }
-                Ok(val) => {
-                    v.push(val);
-                }
-            }
+            v.push(execute_part(item.deref(), context, allow_undefined)?);
         }
         Ok(create_data_arc(Data::Array(v)))
     }
@@ -103,19 +109,9 @@ impl Expression for ExpressionMap {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
         let mut v = HashMap::with_capacity(self.map.len());
         for (key, item) in &self.map {
-            match key.execute(context, allow_undefined) {
-                Err(err) => {
-                    return Err(err);
-                }
-                Ok(key_val) => match item.execute(context, allow_undefined) {
-                    Err(err) => {
-                        return Err(err);
-                    }
-                    Ok(val) => {
-                        v.insert(key_val.to_string(), val);
-                    }
-                },
-            }
+            let key_val = execute_part(key.deref(), context, allow_undefined)?;
+            let val = execute_part(item.deref(), context, allow_undefined)?;
+            v.insert(key_val.to_string(), val);
         }
         Ok(create_data_arc(Data::Map(v)))
     }
@@ -152,10 +148,7 @@ impl ExpressionMethod {
         arguments: &[Data],
         context: &mut GlobalDataLock,
     ) -> ExpressionResult {
-        match context
-            .actions
-            .execute(self.method.as_str(), arguments, context)
-        {
+        match context.execute_action(self.method.as_str(), arguments) {
             Ok(rdata) => Ok(create_data_arc(rdata)),
             Err(err) => Err(err),
         }
@@ -549,7 +542,11 @@ impl ExpressionOperator {
             Operator::Equal => operation_equal(left, right),
             Operator::NotEqual => operation_not_equal(left, right),
             Operator::Modulus => operation_modulus(left, right),
-            Operator::Assign | Operator::AssignUndefined | Operator::Not | Operator::Negate => {
+            Operator::Assign
+            | Operator::AssignUndefined
+            | Operator::Not
+            | Operator::NotWord
+            | Operator::Negate => {
                 // These "operation" are handled by explicit Expression-implementations
                 // and this line should never be reached.
                 Data::Error("Internal Error".to_string())
@@ -560,12 +557,7 @@ impl ExpressionOperator {
 
 impl Expression for ExpressionOperator {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
-        let left_result = match self.left.execute(context, allow_undefined) {
-            Err(err) => {
-                return Err(err);
-            }
-            Ok(val) => val.clone(),
-        };
+        let left_result = execute_part(self.left.as_ref(), context, allow_undefined)?;
         // Skip the right side if the left side already defines the result.
         let is_decided = match (&self.operator, left_result.lock().unwrap().deref()) {
             (Operator::And, Data::Boolean(left)) => !*left,
@@ -577,12 +569,7 @@ impl Expression for ExpressionOperator {
                 self.operator == Operator::Or,
             )));
         }
-        let right_result = match self.right.execute(context, allow_undefined) {
-            Err(err) => {
-                return Err(err);
-            }
-            Ok(val) => val.clone(),
-        };
+        let right_result = execute_part(self.right.as_ref(), context, allow_undefined)?;
         #[cfg(feature = "Debug")]
         debug!(
             "ExpressionOperator::execute: <{:?}={}> {:?} <{:?}={}>",
@@ -663,7 +650,10 @@ impl Expression for ExpressionNegate {
         let value = self.right.execute(context, allow_undefined)?;
         let data = value.lock().unwrap().clone();
         match data {
-            Data::Integer(v) => Ok(create_data_arc(Data::Integer(v.saturating_neg()))),
+            Data::Integer(v) => match v.checked_neg() {
+                Some(result) => Ok(create_data_arc(Data::Integer(result))),
+                None => Err(integer_overflow("-")),
+            },
             Data::Double(v) => Ok(create_data_arc(Data::Double(-v))),
             Data::Error(err) => Err(err),
             _ => Err("'-' can only be applied on numeric expressions.".to_string()),
@@ -694,11 +684,8 @@ impl Expression for ExpressionSequence {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
         let mut r = create_data_arc(Data::None());
         for exp in &self.expressions {
-            r = exp.execute(context, allow_undefined)?;
-            // The result of the remaining expressions must not hide the error.
-            if let Data::Error(err) = r.lock().unwrap().deref() {
-                return Err(err.clone());
-            }
+            // The result of the remaining expressions must not hide an error.
+            r = execute_part(exp.deref(), context, allow_undefined)?;
         }
         Ok(r)
     }
@@ -718,6 +705,8 @@ impl Expression for ExpressionSequence {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+
     use std::collections::HashMap;
 
     use crate::common::init_logging;
@@ -1022,7 +1011,7 @@ mod tests {
         assert_eq!(rs, Ok(create_data_arc(Data::Integer(1))));
     }
 
-    /// Executes the expressions, all of them have to result in Data::Error.
+    /// Executes the expressions, all of them have to fail or to result in Data::Error.
     fn assert_error_results(expressions: &[&str], expected_message: &str) {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
             #[cfg(feature = "Trace_Method")]
@@ -1030,16 +1019,19 @@ mod tests {
         ));
         let context = &mut ec.global_data.lock().unwrap();
         for expression in expressions {
-            let rs = ExpressionParser::execute_str(expression, context).unwrap();
-            match &*rs.lock().unwrap() {
-                Data::Error(message) => assert!(
-                    message.contains(expected_message),
-                    "{}: {}",
-                    expression,
-                    message
-                ),
-                data => panic!("{} results in {}", expression, data),
+            let message = match ExpressionParser::execute_str(expression, context) {
+                Err(message) => message,
+                Ok(value) => match value.lock().unwrap().deref() {
+                    Data::Error(message) => message.clone(),
+                    data => panic!("{} results in {}", expression, data),
+                },
             };
+            assert!(
+                message.contains(expected_message),
+                "{}: {}",
+                expression,
+                message
+            );
         }
     }
 

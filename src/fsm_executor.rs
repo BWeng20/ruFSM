@@ -24,7 +24,10 @@ use crate::event_io_processor::scxml_event_io_processor::ScxmlEventIOProcessor;
 use crate::event_io_processor::EventIOProcessor;
 use crate::fsm;
 use crate::fsm::Fsm;
-use crate::fsm::{Event, FinishMode, InvokeId, ParamPair, ScxmlSession, SessionId};
+use crate::fsm::{
+    parse_error_limit, Event, FinishMode, InvokeId, ParamPair, ScxmlSession, SessionId,
+    DEFAULT_ERROR_LIMIT, ERROR_LIMIT_OPTION,
+};
 #[cfg(feature = "xml")]
 use crate::scxml_reader;
 #[cfg(feature = "xml")]
@@ -36,11 +39,18 @@ use crate::serializer::fsm_reader::FsmReader;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
 
-#[derive(Default)]
 pub struct ExecutorState {
     pub processors: Vec<Arc<Mutex<Box<dyn EventIOProcessor>>>>,
     pub sessions: HashMap<SessionId, ScxmlSession>,
     pub datamodel_options: HashMap<String, String>,
+    /// See [ERROR_LIMIT_OPTION].
+    pub error_limit: u32,
+}
+
+impl Default for ExecutorState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone)]
@@ -89,6 +99,7 @@ impl ExecutorState {
             processors: Vec::new(),
             sessions: HashMap::new(),
             datamodel_options: HashMap::new(),
+            error_limit: DEFAULT_ERROR_LIMIT,
         }
     }
 }
@@ -151,11 +162,18 @@ impl FsmExecutor {
         self.set_include_paths(&include_path_from_arguments(named_arguments));
     }
 
-    /// Sets the options for datamodels and Event I/O Processors. Ignores all other arguments.\
+    /// Sets the options for sessions, datamodels and Event I/O Processors. Ignores all other
+    /// arguments.\
     /// Panics if the value of an option is illegal.
     pub fn set_global_options_from_arguments(&mut self, named_arguments: &HashMap<&str, String>) {
+        let error_limit = named_arguments
+            .get(ERROR_LIMIT_OPTION)
+            .map(|value| parse_error_limit(value).unwrap_or_else(|message| panic!("{}", message)));
         let processors = {
             let mut guard = self.state.lock().unwrap();
+            if let Some(error_limit) = error_limit {
+                guard.error_limit = error_limit;
+            }
             for (name, value) in named_arguments {
                 if let Some(datamodel_option) = name.strip_prefix(DATAMODEL_OPTION_PREFIX) {
                     guard
@@ -361,10 +379,32 @@ impl FsmExecutor {
 mod tests {
     use std::collections::HashMap;
 
+    use crate::fsm::{parse_error_limit, ERROR_LIMIT_OPTION};
+    use crate::fsm_executor::FsmExecutor;
     use crate::scxml_reader;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
+
+    #[test]
+    fn error_limit_is_an_option() {
+        let mut executor = FsmExecutor::new_without_io_processor();
+        assert_eq!(executor.state.lock().unwrap().error_limit, 10);
+        for (value, expected) in [("0", 0), ("25", 25), (" 7 ", 7)] {
+            let options = HashMap::from([(ERROR_LIMIT_OPTION, value.to_string())]);
+            executor.set_global_options_from_arguments(&options);
+            assert_eq!(executor.state.lock().unwrap().error_limit, expected);
+        }
+        // Other options don't change the limit.
+        let options = HashMap::from([("trace", "all".to_string())]);
+        executor.set_global_options_from_arguments(&options);
+        assert_eq!(executor.state.lock().unwrap().error_limit, 7);
+
+        for value in ["", "abc", "-1", "1.5", "99999999999"] {
+            let result = parse_error_limit(value);
+            assert!(result.is_err(), "'{}' results in {:?}", value, result);
+        }
+    }
 
     /// Invoked sessions send events while the parent is still starting other sessions and
     /// receives delayed events. This must not result in a deadlock.

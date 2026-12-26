@@ -12,15 +12,15 @@ To select this model in SCXML use `datamodel="rfsm-expression"`.
 ### Syntax (_DRAFT_)
 
 ```
-  <expression-list>  ::= <expression> {";" <expression>}
+  <expression-list>  ::= [<expression>] {";" [<expression>]}
   <expression>       ::= <sub-expression> [<operator> <expression>]
-  <sub-expression>   ::= {"!" | "-"}( <data> | "(" <expression> ")" ){ "." <method> | "." <identifier> | <index-expression> }
+  <sub-expression>   ::= {"!" | "-" | "not"}( <data> | "(" <expression> ")" ){ "." <method> | "." <identifier> | <index-expression> }
   <data>             ::= <method> | <identifier> | <constant>
   <method>           ::= <identifier> "(" <arguments> ")"
-  <index-expression> ::= "[" <sub-expression> "]"
+  <index-expression> ::= "[" <expression> "]"
   <constant>         ::= "null" | <map> | <array> | <boolean> | <string> | <number>
   <map>              ::= "{" [<map-field>{ "," <map-field> } ] "}"
-  <map-field>        ::= <sub-expression> ":" <sub-expression>
+  <map-field>        ::= <expression> ":" <expression>
   <array>            ::= "[" <arguments> "]"
   <boolean>          ::= "true" | "false"
   
@@ -33,13 +33,29 @@ To select this model in SCXML use `datamodel="rfsm-expression"`.
 
   <string>           ::= '"' { <character> } '"' | "'" { <character> } "'"
   <character>        ::= As specified in JSON: unicode character. '"', "'", '\' and control characters escaped. 
-  <arguments>        ::= [ <sub-expression>{"," <sub-expression>} ]
+  <arguments>        ::= [ <expression>{"," <expression>} ]
   <identifier>       ::= <letter>{<letter>|<digit>}
-  <operator>         ::= "?=" | "=" | "==" | "!=" | ">=" | "<=" | ">" | "<" | "*" | "%" | "+" | "-" | ":" | "/" | "&" | "|"
-  <letter>           ::= "A" .. "Z" | "a" .. "z" | "_"  
+  <operator>         ::= "?=" | "=" | "==" | "!=" | ">=" | "<=" | ">" | "<" | "*" | "%" | "+" | "-" | ":" | "/"
+                         | "&" | "&&" | "and" | "|" | "||" | "or"
+  <letter>           ::= "A" .. "Z" | "a" .. "z" | "_" | "$" | none-ASCII letters
 ```
 
 Numbers are represented as specified in JSON.
+
+The words `and`, `or` and `not` are operators, but they can still be used as names of members, e.g. `a.not`.
+A variable can't have the name `not`.
+
+### Usage in XML
+
+Expressions are part of an XML document. In attributes the characters `&` and `<` have to be written as `&amp;` and
+`&lt;`, otherwise the document is rejected or not valid. The words `and`, `or` and `not` avoid this:
+
+```xml
+  <transition cond="a == 1 and not In('s2')" target="s3"/>
+  <transition cond="a == 1 &amp; !In('s2')" target="s3"/>
+```
+
+All examples below show the expressions without this XML encoding.
 
 ### Encoding
 
@@ -63,15 +79,18 @@ The available operators and their meaning
 | `>=`, `<=`, `>`, `<` | Comparison     | Results to `true` if left and right satisfies the condition. Works only on two numeric or two string types.          |
 | `/`, `:`             | Division       | Works only on numeric types. Returns a Data::Double. Division by 0 is an error.                                      |
 | `*`                  | Multiplication | Works only on numeric types. Returns a Data::Double if at least one operant is Double, otherwise Data::Integer.      |
-| `+`                  | Aggregation    | Computes the sum for Data::Integer or Data::Double and the aggregation for Data::Map and Data::Array.                |
+| `+`                  | Aggregation    | Computes the sum for Data::Integer or Data::Double and the aggregation for Data::Map, Data::Array and Data::String.  |
 | `-`                  | Minus          | Computes the difference of left and right. Works only on numeric types.                                              |
 | `%`                  | Modulus        | Computes the remainder of dividing left by right. Works only on numeric types. Modulus by 0 is an error.             |
-| `&`                  | And            | Results to `true` if both sides are `true`. Works only on boolean types. See note below.                             |
-| `\|`                 | Or             | Results to `true` if at least one side is `true`. Works only on boolean types. See note below.                       |
-| `!` (prefix)         | Not            | Negates the boolean expression on the right side.                                                                    |
+| `&`, `&&`, `and`     | And            | Results to `true` if both sides are `true`. Works only on boolean types. See note below.                             |
+| `\|`, `\|\|`, `or`   | Or             | Results to `true` if at least one side is `true`. Works only on boolean types. See note below.                       |
+| `!`, `not` (prefix)  | Not            | Negates the boolean expression on the right side. `not` binds weaker, see precedence below.                          |
 | `-` (prefix)         | Sign           | Negates the numeric expression on the right side.                                                                    |
 
-The right side of `&` and `|` is only evaluated if the left side doesn't already define the result. So it's safe to write
+The result of integer operations must be in the range of a 64-bit signed integer, everything else is an error. Use a
+`Data::Double` for larger numbers, e.g. `a * 2.0` instead of `a * 2`.
+
+The right side of _And_ and _Or_ is only evaluated if the left side doesn't already define the result. So it's safe to write
 `isDefined(a) & a == 1`. Assignments, methods and errors on a skipped right side have no effect.
 
 The precedence of the operators, starting with the strongest binding. Use brackets to force a different order.
@@ -84,8 +103,9 @@ The precedence of the operators, starting with the strongest binding. Use bracke
 | `+`, `-`                  | left to right |
 | `<`, `<=`, `>`, `>=`      | left to right |
 | `==`, `!=`                | left to right |
-| `&`                       | left to right |
-| `\|`                      | left to right |
+| `not`                     | right to left |
+| `&`, `&&`, `and`          | left to right |
+| `\|`, `\|\|`, `or`        | left to right |
 | `=`, `?=`                 | right to left |
 
 The following expression will return _true_:
@@ -94,7 +114,16 @@ The following expression will return _true_:
     10 - 3 - 2 == 5 & 1 + 2 * 3 == 7
 ```
 
-As mentioned above, the "+" operator aggregates arrays and maps.
+So `not a == b` is the same as `!(a == b)`, while `!a == b` is the same as `(!a) == b`.
+
+As mentioned above, the "+" operator aggregates strings, arrays and maps.
+
+If one operant is a `Data::String`, the other one is converted to a string and appended.
+The following expression will return _true_:
+
+```
+    'Count: ' + 5 == 'Count: 5'
+```
 
 If the first operant is an `Data::Array` the second operant will be added to the resulting array.
 If the second operant is also some array, both will be merged. <br/>
@@ -148,7 +177,8 @@ of &lt;param&gt;, &lt;content&gt; and _namelist_.
 
 #### Conditional (ternary) operator
 
-The language has no ternary operator, but you can simulate it with a map:
+The language has no ternary operator, but you can simulate it with a map. Both values are always evaluated, so both
+have to be valid. For values that are possibly missing use the function `default`, see below.
 
 ```
   {true:'this is correct', false:'this is wrong'}[ condition ]
@@ -160,13 +190,30 @@ Example:
   {true:'is One', false:'is not 1'}[ A == 1 ]
 ```
 
-Will return "_is not One_" if "_A_" is not 1.
+Will return "_is not 1_" if "_A_" is not 1.
 
 #### Expression lists
 
 The result of an expression list is the result of the last expression. The execution stops at the first expression
 that fails and the complete list results in this error. According to SCXML, the event _"error.execution"_ is placed in the
 internal event queue if an expression fails.
+
+#### Conditions
+
+SCXML requires that conditions have no side effects. Assignments with `=` or `?=` are therefore rejected in _cond_ and
+the condition fails. Use `==` to compare values.
+
+#### Errors
+
+If an expression fails, the expression and the reason are written to the log. For syntax errors the reason also contains
+the position, for expressions with multiple lines together with the line:
+
+```
+  Script Error: a b => Operator expected before 'b' at column 3
+```
+
+An error inside an array, a map or an operand is also an error of the complete expression. So `5 / 0 == 1` is not
+_false_, but an error.
 
 ### Custom Actions
 
@@ -196,6 +243,44 @@ There are several pre-defined Actions:
 | indexOf   | Two arguments of type Data::String.                                                                                                                                                                | Data::Integer | Get the character index of the second string in the first one. -1, if the string was not found.     |
 | toString  | One argument of any type except Data::Error                                                                                                                                                        | Data::String  | Calculates the textual representation of the argument.                                              |
 | In        | One argument of type Data::String.                                                                                                                                                                 | Data::Boolean | Implements SCXML "In" function. Returns _true_, if the given state is in the current configuration. |
+| log       | One argument of any type except Data::Error                                                                                                                                                        | Data::None    | Writes the textual representation of the argument to the log.                                       |
+| default | Two arguments of any type | Same as one of the arguments | Returns the first argument. If it is undefined, `null` or its evaluation fails, the second one is returned. |
+| toNumber | One argument of type Data::String, Data::Integer or Data::Double | Data::Integer or Data::Double | Converts text to a number, spaces at the start and end are ignored. Any other text is an error. |
+| parseJson | One argument of type Data::String | Depends on the text | Converts JSON to the matching value. The text is never executed. Illegal JSON is an error. |
+| keys | One argument of type Data::Map | Data::Array | Get the names of all entries, in alphabetical order. |
+| contains | Two arguments. The first one is of type <ul><li>Data::String - searches for some text</li><li>Data::Array - searches for an item</li><li>Data::Map - searches for the name of an entry</li></ul> | Data::Boolean | Returns _true_, if the first argument contains the second one. |
+| substring | One argument of type Data::String and one or two positions | Data::String | Get the characters from the first position up to, but not including, the second one or the end of the text. Positions start with 0, negative ones are an error. |
+| split | Two arguments of type Data::String | Data::Array | Splits the first text at each occurrence of the second one. If the second one is empty, the result contains the single characters. |
+| round | One argument of type <ul><li>Data::Double</li><li>Data::Integer</li></ul> | Data::Integer | Get the nearest integer, `2.5` results in `3` and `-2.5` in `-3`. |
+| floor | One argument of type <ul><li>Data::Double</li><li>Data::Integer</li></ul> | Data::Integer | Get the largest integer that is not greater than the argument, `-2.1` results in `-3`. |
+| min, max | Any number of arguments of type Data::Integer or Data::Double, or one Data::Array with such items | Same as the selected number | Get the smallest or largest number. |
+
+Custom actions with the same name replace the pre-defined ones.
+
+#### Missing values and conversions
+
+Use `default` for values that are possibly missing:
+
+```
+  default(_event.data.count, 0) + 1
+```
+
+Values of &lt;param&gt; that are received by HTTP are always text, and JSON inside &lt;content&gt; is not converted.
+Use `toNumber` and `parseJson` to convert them. A failed conversion is an error, with `default` you can replace it:
+
+```
+  toNumber(_event.data.count) * 2
+  default(toNumber(_event.data.count), 0)
+  parseJson(_event.data).list[0]
+```
+
+A &lt;foreach&gt; on a map provides only the values. Use `keys` to get the names in a well-defined order:
+
+```xml
+  <foreach array="keys(m)" item="name">
+    <log expr="name + ' = ' + m[name]"/>
+  </foreach>
+```
 
 ### Control Structures
 

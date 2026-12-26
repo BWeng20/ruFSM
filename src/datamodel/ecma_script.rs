@@ -24,10 +24,10 @@ use crate::common::debug;
 use crate::common::ArgOption;
 use crate::common::{error, info, warn};
 use crate::datamodel::{
-    create_data_arc, str_to_source, Data, DataArc, Datamodel, DatamodelFactory, GlobalDataArc,
-    EVENT_VARIABLE_FIELD_DATA, EVENT_VARIABLE_FIELD_INVOKE_ID, EVENT_VARIABLE_FIELD_NAME,
-    EVENT_VARIABLE_FIELD_ORIGIN, EVENT_VARIABLE_FIELD_ORIGIN_TYPE, EVENT_VARIABLE_FIELD_SEND_ID,
-    EVENT_VARIABLE_FIELD_TYPE, EVENT_VARIABLE_NAME,
+    create_data_arc, json_to_data, str_to_source, Data, DataArc, Datamodel, DatamodelFactory,
+    GlobalDataArc, EVENT_VARIABLE_FIELD_DATA, EVENT_VARIABLE_FIELD_INVOKE_ID,
+    EVENT_VARIABLE_FIELD_NAME, EVENT_VARIABLE_FIELD_ORIGIN, EVENT_VARIABLE_FIELD_ORIGIN_TYPE,
+    EVENT_VARIABLE_FIELD_SEND_ID, EVENT_VARIABLE_FIELD_TYPE, EVENT_VARIABLE_NAME,
 };
 use crate::event_io_processor::SYS_IO_PROCESSORS;
 use crate::executable_content::ExecutableContent;
@@ -82,35 +82,11 @@ fn js_to_string(jv: &JsValue, ctx: &mut Context) -> String {
 /// The largest integer that a JavaScript number can represent safely, see "Number.MAX_SAFE_INTEGER".
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// Converts a JSON value. Integers that JavaScript can't represent safely are rounded, as by
-/// "JSON.parse".
-fn json_to_data(value: serde_json::Value) -> Data {
-    match value {
-        serde_json::Value::Null => Data::Null(),
-        serde_json::Value::Bool(b) => Data::Boolean(b),
-        serde_json::Value::Number(n) => match n.as_i64() {
-            Some(i) if i.unsigned_abs() <= MAX_SAFE_INTEGER => Data::Integer(i),
-            _ => Data::Double(n.as_f64().unwrap_or(f64::NAN)),
-        },
-        serde_json::Value::String(s) => Data::String(s),
-        serde_json::Value::Array(array) => Data::Array(
-            array
-                .into_iter()
-                .map(|item| create_data_arc(json_to_data(item)))
-                .collect(),
-        ),
-        serde_json::Value::Object(object) => Data::Map(
-            object
-                .into_iter()
-                .map(|(key, item)| (key, create_data_arc(json_to_data(item))))
-                .collect(),
-        ),
-    }
-}
-
-/// Converts text to data if it is JSON.
+/// Converts text to data if it is JSON. Integers that JavaScript can't represent safely are rounded,
+/// as by "JSON.parse".
 fn json_text_to_data(text: &str) -> Option<Data> {
-    serde_json::from_str(text).ok().map(json_to_data)
+    let value = serde_json::from_str(text).ok()?;
+    Some(json_to_data(value, MAX_SAFE_INTEGER))
 }
 
 /// W3C B.2.8.1: If the text can be interpreted as JSON, the matching ECMAScript object is created.
