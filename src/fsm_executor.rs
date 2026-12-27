@@ -10,7 +10,9 @@ use std::fs::File;
 use std::io::BufReader;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "xml")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{SendError, Sender};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 
@@ -19,7 +21,9 @@ use crate::actions::ActionWrapper;
 use crate::common::debug;
 use crate::datamodel::DATAMODEL_OPTION_PREFIX;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
-use crate::event_io_processor::http_event_io_processor::BasicHTTPEventIOProcessor;
+use crate::event_io_processor::http_event_io_processor::{
+    parse_http_port, BasicHTTPEventIOProcessor, HTTP_DEFAULT_PORT, HTTP_PORT_OPTION,
+};
 use crate::event_io_processor::scxml_event_io_processor::ScxmlEventIOProcessor;
 use crate::event_io_processor::EventIOProcessor;
 use crate::fsm;
@@ -38,6 +42,16 @@ use crate::serializer::default_protocol_reader::DefaultProtocolReader;
 use crate::serializer::fsm_reader::FsmReader;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
+
+/// Address of the HTTP server.
+#[cfg(feature = "BasicHttpEventIOProcessor")]
+const HTTP_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+
+/// Host name for the location of the HTTP server.\
+/// Not "localhost", as clients possibly try IPv6 first. On Windows this delays each message by
+/// about 2 seconds.
+#[cfg(feature = "BasicHttpEventIOProcessor")]
+const HTTP_LOCATION_NAME: &str = "127.0.0.1";
 
 pub struct ExecutorState {
     pub processors: Vec<Arc<Mutex<Box<dyn EventIOProcessor>>>>,
@@ -121,37 +135,76 @@ impl FsmExecutor {
             .push(Arc::new(Mutex::new(processor)));
     }
 
-    pub fn new_without_io_processor() -> FsmExecutor {
-        let mut e = FsmExecutor {
+    /// Creates an executor without any processor.
+    fn new_empty() -> FsmExecutor {
+        FsmExecutor {
             state: ExecutorStateArc::new(),
             include_paths: Vec::new(),
-        };
+        }
+    }
+
+    pub fn new_without_io_processor() -> FsmExecutor {
+        let mut e = Self::new_empty();
         e.add_processor(Box::new(ScxmlEventIOProcessor::new()));
         e
     }
 
+    /// Creates an executor with all Event I/O Processors of the active features.\
+    /// The HTTP server uses the default port. If it can't be started, this is only logged. Use
+    /// [new_with_options](Self::new_with_options) for another port or to get an error.
     pub async fn new_with_io_processor() -> FsmExecutor {
-        let mut e = FsmExecutor {
-            state: ExecutorStateArc::new(),
-            include_paths: Vec::new(),
-        };
+        let mut e = Self::new_empty();
         #[cfg(feature = "BasicHttpEventIOProcessor")]
         {
-            let w = Box::new(
-                BasicHTTPEventIOProcessor::new(
-                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-                    // Not "localhost", as clients possibly try IPv6 first. On Windows this delays each
-                    // message by about 2 seconds.
-                    "127.0.0.1",
-                    5555,
-                    e.state.clone(),
-                )
-                .await,
+            let processor = BasicHTTPEventIOProcessor::new(
+                HTTP_ADDRESS,
+                HTTP_LOCATION_NAME,
+                HTTP_DEFAULT_PORT,
+                e.state.clone(),
             );
-            e.add_processor(w);
+            e.add_processor(Box::new(processor.await));
         }
-        e.add_processor(Box::new(ScxmlEventIOProcessor::new()));
+        e.add_other_processors();
         e
+    }
+
+    /// Creates an executor with all Event I/O Processors of the active features and sets the
+    /// options, see [set_global_options_from_arguments](Self::set_global_options_from_arguments).
+    /// With feature "BasicHttpEventIOProcessor", "http:port" is supported too.\
+    /// Returns an error message if the value of an option is illegal or if the HTTP server can't be
+    /// started, e.g. because the port is already in use.
+    pub async fn new_with_options(
+        named_arguments: &HashMap<&str, String>,
+    ) -> Result<FsmExecutor, String> {
+        let mut e = Self::new_empty();
+        #[allow(unused_mut)]
+        let mut options = named_arguments.clone();
+        #[cfg(feature = "BasicHttpEventIOProcessor")]
+        {
+            // The server can't change the port later, so it's not a global option.
+            let port = match options.remove(HTTP_PORT_OPTION) {
+                None => HTTP_DEFAULT_PORT,
+                Some(value) => parse_http_port(&value)?,
+            };
+            let processor = BasicHTTPEventIOProcessor::try_new(
+                HTTP_ADDRESS,
+                HTTP_LOCATION_NAME,
+                port,
+                e.state.clone(),
+            );
+            e.add_processor(Box::new(processor.await?));
+        }
+        e.add_other_processors();
+        if let Err(message) = e.set_global_options(&options) {
+            e.shutdown();
+            return Err(message);
+        }
+        Ok(e)
+    }
+
+    /// Adds all processors except HTTP.
+    fn add_other_processors(&mut self) {
+        self.add_processor(Box::new(ScxmlEventIOProcessor::new()));
     }
 
     #[cfg(feature = "xml")]
@@ -166,9 +219,19 @@ impl FsmExecutor {
     /// arguments.\
     /// Panics if the value of an option is illegal.
     pub fn set_global_options_from_arguments(&mut self, named_arguments: &HashMap<&str, String>) {
+        if let Err(message) = self.set_global_options(named_arguments) {
+            panic!("{}", message);
+        }
+    }
+
+    fn set_global_options(
+        &mut self,
+        named_arguments: &HashMap<&str, String>,
+    ) -> Result<(), String> {
         let error_limit = named_arguments
             .get(ERROR_LIMIT_OPTION)
-            .map(|value| parse_error_limit(value).unwrap_or_else(|message| panic!("{}", message)));
+            .map(|value| parse_error_limit(value))
+            .transpose()?;
         let processors = {
             let mut guard = self.state.lock().unwrap();
             if let Some(error_limit) = error_limit {
@@ -186,12 +249,10 @@ impl FsmExecutor {
         // The state must not be locked while a processor is locked.
         for processor in &processors {
             for (name, value) in named_arguments {
-                let result = processor.lock().unwrap().set_option(name, value);
-                if let Err(message) = result {
-                    panic!("{}", message);
-                }
+                processor.lock().unwrap().set_option(name, value)?;
             }
         }
+        Ok(())
     }
 
     pub fn set_include_paths(&mut self, include_path: &Vec<PathBuf>) {
@@ -241,9 +302,11 @@ impl FsmExecutor {
         #[allow(unused_variables)]
         let extension = uri.rsplit('.').next().unwrap_or_default();
 
-        #[allow(unused_variables)]
         #[allow(unused_mut)]
-        let mut sm: Result<Box<Fsm>, String> = Err("".to_string());
+        let mut sm: Result<Box<Fsm>, String> = Err(format!(
+            "Files of type '{}' are not supported, check the features \"xml\" and \"serializer\"",
+            extension
+        ));
 
         // Use reader to parse the scxml file:
         #[cfg(feature = "xml")]
@@ -271,9 +334,6 @@ impl FsmExecutor {
                 Err(err) => Err(err.to_string()),
             }
         }
-
-        #[cfg(all(not(feature = "xml"), not(feature = "serializer")))]
-        let sm = Ok(Box::new(Fsm::new()));
 
         if let Ok(ref mut fsm) = &mut sm {
             fsm.file = Some(uri.to_string());
@@ -322,7 +382,8 @@ impl FsmExecutor {
         #[cfg(feature = "xml")]
         let sm = scxml_reader::parse_from_xml_with_includes(xml.to_string(), &self.include_paths);
         #[cfg(not(feature = "xml"))]
-        let sm = Ok(Box::new(Fsm::new()));
+        let sm: Result<Box<Fsm>, String> =
+            Err("XML is not supported, check the feature \"xml\"".to_string());
 
         match sm {
             Ok(mut fsm) => {
@@ -379,12 +440,28 @@ impl FsmExecutor {
 mod tests {
     use std::collections::HashMap;
 
+    use crate::actions::ActionWrapper;
     use crate::fsm::{parse_error_limit, ERROR_LIMIT_OPTION};
     use crate::fsm_executor::FsmExecutor;
     use crate::scxml_reader;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
+
+    #[test]
+    fn unsupported_files_are_reported() {
+        let mut executor = FsmExecutor::new_without_io_processor();
+        let result = executor.execute(
+            "test/simple.unknown",
+            ActionWrapper::new(),
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        );
+        let Err(message) = result else {
+            panic!("The file must be rejected");
+        };
+        assert!(message.contains("'unknown' are not supported"), "{message}");
+    }
 
     #[test]
     fn error_limit_is_an_option() {

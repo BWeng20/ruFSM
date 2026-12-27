@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::rc::Rc;
 
 use crate::actions::{Action, ActionWrapper};
 #[cfg(feature = "Debug")]
@@ -28,16 +29,39 @@ pub const RFSM_EXPRESSION_DATAMODEL_LC: &str = "rfsm-expression";
 pub struct RFsmExpressionDatamodel {
     pub global_data: GlobalDataArc,
     null_data: DataArc,
-    compilations: HashMap<usize, Box<dyn Expression>>,
+    /// The parsed expressions, shared by all executions.
+    compilations: HashMap<usize, Rc<dyn Expression>>,
 }
 
 impl RFsmExpressionDatamodel {
     pub fn new(global_data: GlobalDataArc) -> RFsmExpressionDatamodel {
-        RFsmExpressionDatamodel {
+        let mut datamodel = RFsmExpressionDatamodel {
             global_data,
             null_data: create_data_arc(Data::Null()),
             compilations: HashMap::new(),
+        };
+        // W3C: _event must not be bound until the first event is processed. It has no value until
+        // then, but the name can't be used for something else.
+        datamodel.initialize_read_only(EVENT_VARIABLE_NAME, Data::None());
+        datamodel
+    }
+
+    /// Sets a variable. Returns false and raises "error.execution" for system variables.\
+    /// *W3C says*:\
+    /// The Processor MUST cause any attempt to change the value of a system variable to fail and MUST
+    /// place the error 'error.execution' on the internal event queue when such an attempt is made.
+    fn store(&mut self, name: &str, data: DataArc) -> bool {
+        let stored = self
+            .global_data
+            .lock()
+            .unwrap()
+            .data
+            .set_undefined_arc(name.to_string(), data);
+        if !stored {
+            self.log(format!("Can't set '{}': System variables are read-only", name).as_str());
+            self.internal_error_execution();
         }
+        stored
     }
 
     /// Get the expression for the source.\
@@ -46,21 +70,21 @@ impl RFsmExpressionDatamodel {
         &mut self,
         source: &SourceCode,
         is_condition: bool,
-    ) -> Result<Box<dyn Expression>, String> {
+    ) -> Result<Rc<dyn Expression>, String> {
         let parse = if is_condition {
             ExpressionParser::parse_condition
         } else {
             ExpressionParser::parse
         };
         if source.source_id == 0 {
-            parse(source.source.clone())
+            parse(source.source.clone()).map(Rc::from)
         } else {
             let compiled = self.compilations.get(&source.source_id);
             match compiled {
                 None => {
-                    let expression = parse(source.source.clone())?;
+                    let expression: Rc<dyn Expression> = parse(source.source.clone())?.into();
                     self.compilations
-                        .insert(source.source_id, expression.get_copy());
+                        .insert(source.source_id, expression.clone());
                     Ok(expression)
                 }
                 Some(expression) => {
@@ -69,13 +93,13 @@ impl RFsmExpressionDatamodel {
                         "get expression from cache : #{} '{}' -> {:?} ",
                         source.source_id, source.source, expression
                     );
-                    Ok(expression.get_copy())
+                    Ok(expression.clone())
                 }
             }
         }
     }
 
-    fn parse(&mut self, data: &Data) -> Result<Box<dyn Expression>, String> {
+    fn parse(&mut self, data: &Data) -> Result<Rc<dyn Expression>, String> {
         match data {
             Data::String(_)
             | Data::Boolean(_)
@@ -84,7 +108,7 @@ impl RFsmExpressionDatamodel {
             | Data::Null()
             | Data::Integer(_)
             | Data::None()
-            | Data::Double(_) => Ok(Box::new(ExpressionConstant::new(data.clone()))),
+            | Data::Double(_) => Ok(Rc::new(ExpressionConstant::new(data.clone()))),
             Data::Error(err) => Err(err.clone()),
             Data::Source(source) => self.compile(source, false),
         }
@@ -98,6 +122,7 @@ impl RFsmExpressionDatamodel {
     ) -> bool {
         let r = match (self.parse(left_expr), self.parse(right_expr)) {
             (Ok(left_parsed), Ok(right_parsed)) => {
+                let (left_parsed, right_parsed) = (Box::new(left_parsed), Box::new(right_parsed));
                 let expression: Box<dyn Expression> = if allow_undefined {
                     Box::new(ExpressionAssignUndefined::new(left_parsed, right_parsed))
                 } else {
@@ -439,42 +464,35 @@ impl Datamodel for RFsmExpressionDatamodel {
             processor_data.insert("location".to_string(), location);
             io_processors_dings.insert(name.clone(), create_data_arc(Data::Map(processor_data)));
         }
-        let mut data_arc = create_data_arc(Data::Map(io_processors_dings));
-        data_arc.set_readonly(true);
-        self.set_arc(SYS_IO_PROCESSORS, data_arc, true);
+        self.initialize_read_only(SYS_IO_PROCESSORS, Data::Map(io_processors_dings));
     }
 
     fn set_from_state_data(&mut self, data: &HashMap<String, DataArc>, set_data: bool) {
         for (name, value) in data {
             if set_data {
-                if let Data::Source(src) = value.lock().unwrap().deref() {
-                    if !src.is_empty() {
-                        // The data from state-data needs to be evaluated
-                        let rs = self.execute_internal_source(src, false);
-                        let data_lock = &mut self.global_data.lock().unwrap();
-                        match rs {
-                            Ok(val) => {
-                                data_lock.data.set_undefined_arc(name.clone(), val.clone());
-                            }
-                            Err(err) => {
-                                error!("Error on Initialize '{}': {}", name, err);
-                                // W3C says:
-                                // If the value specified for a <data> element (by 'src', children, or
-                                // the environment) is not a legal data value, the SCXML Processor MUST
-                                // raise place error.execution in the internal event queue and MUST
-                                // create an empty data element in the data model with the specified id.
-                                data_lock.data.set_undefined(name.clone(), Data::None());
-                                data_lock.enqueue_internal(Event::error_execution(&None, &None));
-                            }
+                let new_value = match value.lock().unwrap().deref() {
+                    Data::Source(src) if src.is_empty() => create_data_arc(Data::Null()),
+                    // The data from state-data needs to be evaluated
+                    Data::Source(src) => match self.execute_internal_source(src, false) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            error!("Error on Initialize '{}': {}", name, err);
+                            // W3C says:
+                            // If the value specified for a <data> element (by 'src', children, or
+                            // the environment) is not a legal data value, the SCXML Processor MUST
+                            // raise place error.execution in the internal event queue and MUST
+                            // create an empty data element in the data model with the specified id.
+                            self.internal_error_execution();
+                            create_data_arc(Data::None())
                         }
-                    } else {
-                        self.set(name, Data::Null(), true);
-                    }
-                } else {
-                    self.set_arc(name, value.clone(), true);
-                }
+                    },
+                    _ => value.clone(),
+                };
+                self.store(name, new_value);
             } else {
-                self.set(name, Data::None(), true);
+                // For system variables, the error is raised later with the value.
+                let global = &mut self.global_data.lock().unwrap();
+                global.data.set_undefined(name.clone(), Data::None());
             }
         }
     }
@@ -489,19 +507,17 @@ impl Datamodel for RFsmExpressionDatamodel {
     }
 
     fn set_arc(&mut self, name: &str, data: DataArc, allow_undefined: bool) {
-        if allow_undefined {
-            self.global_data
-                .lock()
-                .unwrap()
-                .data
-                .set_undefined_arc(name.to_string(), data);
-        } else {
-            self.global_data
-                .lock()
-                .unwrap()
-                .data
-                .set_arc(name.to_string(), data);
+        if allow_undefined || self.global_data.lock().unwrap().data.get(name).is_some() {
+            self.store(name, data);
         }
+    }
+
+    fn set_by_location(&mut self, location: &str, data: Data) -> Result<(), String> {
+        let left = ExpressionParser::parse(location.to_string())?;
+        let assignment =
+            ExpressionAssignUndefined::new(left, Box::new(ExpressionConstant::new(data)));
+        let mut global = self.global_data.lock().unwrap();
+        assignment.execute(&mut global, true).map(|_| ())
     }
 
     fn set_event(&mut self, event: &Event) {
@@ -629,9 +645,11 @@ impl Datamodel for RFsmExpressionDatamodel {
                 for (idx, item) in items.into_iter().enumerate() {
                     #[cfg(feature = "Debug")]
                     debug!("ForEach: #{} {}={}", idx, item_name, item);
-                    self.set_arc(item_name, item, true);
-                    if !index.is_empty() {
-                        self.set(index, Data::Integer(idx as i64), true);
+                    self.store(item_name, item);
+                    if !index.is_empty()
+                        && !self.store(index, create_data_arc(Data::Integer(idx as i64)))
+                    {
+                        return false;
                     }
                     if !execute_body(self) {
                         return false;
@@ -694,6 +712,7 @@ impl Datamodel for RFsmExpressionDatamodel {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     use crate::actions::Action;
     use crate::common::init_logging;
@@ -1164,6 +1183,138 @@ mod tests {
             let mut guard = ec.global_data.lock().unwrap();
             assert_eq!(guard.internalQueue.dequeue().name, "error.execution");
             assert!(guard.internalQueue.isEmpty());
+        }
+    }
+
+    /// "null" is no value, so it is neither less nor greater than a number.
+    #[test]
+    fn null_is_not_a_number() {
+        let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        ));
+        ec.add_functions(&mut Fsm::new());
+        // <data id="count"/>
+        ec.set_from_state_data(
+            &HashMap::from([("count".to_string(), create_data_arc(str_to_source("")))]),
+            true,
+        );
+        for operator in ["<", "<=", ">", ">=", "+", "-", "*", "/", "%"] {
+            for (left, right) in [
+                ("null", "1"),
+                ("1", "null"),
+                ("null", "2.5"),
+                ("null", "null"),
+                ("count", "5"),
+                ("5", "count"),
+            ] {
+                let script = format!("{left} {operator} {right}");
+                assert!(ec.execute(&str_to_source(&script)).is_err(), "{}", script);
+                let condition = str_to_source(&script);
+                assert!(ec.execute_condition(&condition).is_err(), "{}", script);
+            }
+        }
+        for condition in [
+            "null == null",
+            "count == null",
+            "null != 0",
+            "count != 0",
+            "!(null == 0)",
+            "[null] != [0]",
+            "default(count, 0) < 5",
+            "count == null or count < 5",
+            "!(count != null and count < 5)",
+        ] {
+            let result = ec.execute_condition(&str_to_source(condition));
+            assert_eq!(result, Ok(true), "{}", condition);
+        }
+    }
+
+    /// Parsed expressions are shared, but the values are always copied.
+    #[test]
+    fn shared_expressions_have_independent_values() {
+        let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        ));
+        let mut source_id = 0;
+        let mut source = |script: &str| {
+            source_id += 1;
+            SourceCode::new(script, source_id)
+        };
+        let script = source("a ?= [1, {'k':'x'}]; a[0] = a[0] + 5; a[1].k = a[1].k + 'y'; a");
+        let first = ec.compile(&script, false).unwrap();
+        let second = ec.compile(&script, false).unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+
+        // All executions start with the original constants.
+        let script = Data::Source(script);
+        let reset = Data::Source(source("a = 0"));
+        for _ in 0..3 {
+            let result = ec.execute(&script).unwrap();
+            assert_eq!(result.lock().unwrap().to_string(), "[6,{'k':xy}]");
+            // The result doesn't belong to the variable or the expression.
+            *result.lock().unwrap() = Data::Null();
+            assert_eq!(ec.execute_condition(&str_to_source("a[0] == 6")), Ok(true));
+            ec.execute(&reset).unwrap();
+        }
+
+        // <assign location="b" expr="a"/>
+        ec.execute(&script).unwrap();
+        ec.execute(&str_to_source("b ?= 0")).unwrap();
+        let (location, expression) = (Data::Source(source("b")), Data::Source(source("a")));
+        let modify = Data::Source(source("b[1].k = 5"));
+        for _ in 0..3 {
+            assert!(ec.assign(&location, &expression));
+            assert_eq!(ec.execute_condition(&str_to_source("b == a")), Ok(true));
+            ec.execute(&modify).unwrap();
+            let condition = str_to_source("b[1].k == 5 and a[1].k == 'xy'");
+            assert_eq!(ec.execute_condition(&condition), Ok(true));
+        }
+    }
+
+    /// W3C 5.10: _event must not be bound until the first event is processed.
+    #[test]
+    fn event_is_reserved_before_the_first_event() {
+        for (script, expected) in [
+            ("isDefined(_event)", Some("false")),
+            ("isDefined(_event.name)", Some("false")),
+            ("default(_event, 1)", Some("1")),
+            // Reading
+            ("_event", None),
+            ("_event.name", None),
+            ("_event == null", None),
+            ("_event + 'x'", None),
+            ("[_event]", None),
+            ("a ?= _event", None),
+            // Writing
+            ("_event = 5", None),
+            ("_event ?= 5", None),
+            ("_event.name = 5", None),
+            ("_event.name ?= 5", None),
+        ] {
+            let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
+                #[cfg(feature = "Trace")]
+                TraceMode::NONE,
+            ));
+            ec.add_functions(&mut Fsm::new());
+            let result = ec.execute(&str_to_source(script)).ok();
+            let result = result.map(|value| value.lock().unwrap().to_string());
+            assert_eq!(result.as_deref(), expected, "{}", script);
+            assert_eq!(
+                ec.execute_condition(&str_to_source("isDefined(_event) or isDefined(a)")),
+                Ok(false),
+                "{}",
+                script
+            );
+
+            ec.set_event(&Event::new_simple("first"));
+            assert_eq!(
+                ec.execute_condition(&str_to_source("_event.name == 'first'")),
+                Ok(true),
+                "{}",
+                script
+            );
         }
     }
 

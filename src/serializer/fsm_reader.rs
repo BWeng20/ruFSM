@@ -78,6 +78,7 @@ where
 
             fsm.pseudo_root = self.read_state_id_by_doc_id();
             fsm.script = self.read_executable_content_id();
+            fsm.check_state_references()?;
 
             let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             info!(
@@ -482,6 +483,26 @@ mod tests {
 
     fn setup() -> TestEnvironment {
         setup_from(FSM_SRC)
+    }
+
+    /// Older versions of the SCXML reader accepted unknown states.
+    #[test]
+    fn unknown_states_should_fail() {
+        let mut fsm = scxml_reader::parse_from_xml(FSM_SRC.to_string()).unwrap();
+        fsm.states.last_mut().unwrap().doc_id = 0;
+        let name = fsm.states.last().unwrap().name.clone();
+        let mut writer: FsmWriter<Vec<u8>> =
+            FsmWriter::new(Box::new(DefaultProtocolWriter::new(Vec::new())));
+        writer.write(&fsm);
+        writer.close();
+
+        let r = Box::new(DefaultProtocolReader::new(&writer.get_writer()[..]));
+        let message = FsmReader::new(r).read().err().unwrap();
+        assert!(
+            message.contains(&format!("Unknown state '{}'", name)),
+            "{}",
+            message
+        );
     }
 
     /// The datamodel needs to distinguish text and expressions.

@@ -32,7 +32,11 @@ The main functional feature switches of the project:
 
 [^1]: Features share dependencies, so the resulting binary size of combined features is smaller than the sum of individual features.
 
-With `BasicHttpEventIOProcessor` the `fsm` tool supports the option `-http:timeout <seconds>`. It limits the time to send an event by HTTP, including the time to wait for the answer.
+With `BasicHttpEventIOProcessor` the `fsm` tool supports the option `-http:port <number>` for the port of the HTTP server.
+The default is 5555, 0 means any free port. If the port is already in use, the tool stops with an error. So programs that run at the same time need different ports.
+In your own programs, use `FsmExecutor::new_with_options` with `"http:port"`.
+
+The option `-http:timeout <seconds>` limits the time to send an event by HTTP, including the time to wait for the answer.
 The default is 10 seconds, 0 means no limit. If the time is exceeded, the sending session gets `error.communication`.
 
 The option `-error:limit <number>` of the `fsm` tool limits the number of `error.execution` events that a session gets before it waits for the next external event.
@@ -106,7 +110,8 @@ To add new data-models, use function `rufsm::fsm::register_datamodel`.
 
 ### Provided Datamodel Implementations
 
-+ EMCAScript-Datamodel, use `datamodel="ecmascript"`. Available if feature _"ECMAScriptModel"_ is turned on.
++ EMCAScript-Datamodel, use `datamodel="ecmascript"`. Available if feature _"ECMAScriptModel"_ is turned on.<br/>
+  System variables like `_event` and their members are read-only, attempts to change them raise `error.execution`. Only the content of `_event.data` can be changed.
 + The Null-Datamodel, use `datamodel="null"`
 + Internal Expression Engine Datamodel, use `datamodel="rfsm-expression"`. Available if feature _"RfsmExpressionModel"_ is turned on.
 
@@ -149,4 +154,4 @@ For the detailed test process see [Test Readme](test/w3c/README.md) and for the 
 >
 > + XML inside &lt;content> is not handled according to _[content_and_namespaces](doc/W3C_SCXML_2024_07_13/index.html#content_and_namespaces)_. The content inside &lt;content> is not interpreted and send to the receiver unmodified.
 > + The number of _error.execution_ events without waiting for an external event is limited (by default 10, see option `-error:limit`). According to W3C, errors that cause new errors are an endless loop.
-> + BasicHTTP Event I/O processor doesn't set the '_event.raw' member, that is needed for optional tests 178, 509, 519, 520 and 534.
+> + BasicHTTP Event I/O processor doesn't set the '_event.raw' member, that is needed for optional tests 178, 509, 518, 519, 520 and 534.

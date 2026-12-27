@@ -1,22 +1,22 @@
 //! Demonstration and Test application.
 //! Usage:
-//!    rfsm \<scxml-file\> \[-trace flag\] \[-error:limit number\] \[-http:timeout seconds\]
+//!    rfsm \<scxml-file\> \[-trace flag\] \[-error:limit number\] \[-http:port number\] \[-http:timeout seconds\]
 extern crate core;
 
-use std::io::{stdout, Write};
+use std::io::{stdout, BufRead, Write};
 use std::sync::mpsc::Sender;
 use std::{io, process, thread, time};
 
-use log::error;
-
 use rufsm::actions::ActionWrapper;
 #[cfg(feature = "Trace")]
-use rufsm::common::handle_trace;
-use rufsm::common::{debug, init_logging};
+use rufsm::common::{debug, handle_trace};
+use rufsm::common::{error, init_logging};
 #[cfg(feature = "ECMAScriptModel")]
 use rufsm::datamodel::ecma_script::ECMA_STRICT_ARGUMENT;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
-use rufsm::event_io_processor::http_event_io_processor::HTTP_TIMEOUT_ARGUMENT;
+use rufsm::event_io_processor::http_event_io_processor::{
+    HTTP_PORT_ARGUMENT, HTTP_TIMEOUT_ARGUMENT,
+};
 use rufsm::fsm::{Event, EventType, ERROR_LIMIT_ARGUMENT};
 use rufsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "xml")]
@@ -24,15 +24,20 @@ use rufsm::scxml_reader::INCLUDE_PATH_ARGUMENT_OPTION;
 #[cfg(feature = "Trace")]
 use rufsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 
+/// Reads events until the input is closed.
 #[allow(unused_mut)]
-fn input_loop(mut sender: Sender<Box<Event>>) {
+fn input_loop(mut input: impl BufRead, mut sender: Sender<Box<Event>>) {
     let mut line = String::new();
-    let stdin = io::stdin();
     loop {
         print!("\nEnter Event >>");
         let _ = stdout().flush();
         line.clear();
-        match stdin.read_line(&mut line) {
+        match input.read_line(&mut line) {
+            Ok(0) => {
+                // E.g. if started as background service. The FSM can still get events in other ways.
+                println!("\nThe input is closed, no more events can be entered.");
+                return;
+            }
             Ok(_s) => {
                 if line.ends_with('\n') {
                     line.pop();
@@ -116,6 +121,8 @@ async fn main_internal() {
         &ECMA_STRICT_ARGUMENT,
         &ERROR_LIMIT_ARGUMENT,
         #[cfg(feature = "BasicHttpEventIOProcessor")]
+        &HTTP_PORT_ARGUMENT,
+        #[cfg(feature = "BasicHttpEventIOProcessor")]
         &HTTP_TIMEOUT_ARGUMENT,
     ]);
 
@@ -131,10 +138,15 @@ async fn main_internal() {
         process::exit(1);
     }
 
-    let mut executor = FsmExecutor::new_with_io_processor().await;
+    let mut executor = match FsmExecutor::new_with_options(&named_opt).await {
+        Ok(executor) => executor,
+        Err(message) => {
+            error!("{}", message);
+            process::exit(1);
+        }
+    };
     #[cfg(feature = "xml")]
     executor.set_include_paths_from_arguments(&named_opt);
-    executor.set_global_options_from_arguments(&named_opt);
 
     #[allow(unused_mut)]
     let mut session;
@@ -174,7 +186,7 @@ async fn main_internal() {
 
         match thread::Builder::new()
             .name("input".to_string())
-            .spawn(move || input_loop(sender_clone))
+            .spawn(move || input_loop(io::stdin().lock(), sender_clone))
         {
             Ok(_) => {
                 let _ = session_thread_join_handle.join();
@@ -192,5 +204,29 @@ async fn main_internal() {
     } else {
         error!("Failed to spawn FSM");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::mpsc::channel;
+
+    use super::input_loop;
+
+    #[test]
+    fn input_loop_ends_with_the_input() {
+        for (input, expected) in [
+            ("", vec![]),
+            ("\n", vec![]),
+            ("help\ngo\r\nstop\n", vec!["go", "stop"]),
+            // The last line has no end.
+            ("go\nstop", vec!["go", "stop"]),
+        ] {
+            let (sender, receiver) = channel();
+            input_loop(Cursor::new(input), sender);
+            let events: Vec<String> = receiver.iter().map(|event| event.name).collect();
+            assert_eq!(events, expected, "{:?}", input);
+        }
     }
 }

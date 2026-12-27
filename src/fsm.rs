@@ -1524,7 +1524,13 @@ impl Fsm {
         state_id: StateId,
         set_data: bool,
     ) {
-        datamodel.initializeDataModel(self, state_id, set_data);
+        // The data of <scxml> is needed from the start, with all bindings.
+        let is_root = state_id == self.pseudo_root;
+        datamodel.initializeDataModel(self, state_id, set_data || is_root);
+        if is_root {
+            // Don't initialize it again if <scxml> is entered.
+            self.get_state_by_id_mut(state_id).isFirstEntry = false;
+        }
 
         for child_state in self.getChildStates(state_id).iterator() {
             self.initialize_data_models_recursive(datamodel, *child_state, set_data);
@@ -1613,23 +1619,65 @@ impl Fsm {
         self.trace_exit_method(datamodel, "interpret", &[]);
     }
 
+    /// Checks that all states that are used by transitions and by "initial" are declared.\
+    /// Returns a message with all unknown states and where they are used.
+    pub fn check_state_references(&self) -> Result<(), String> {
+        let describe = |id: StateId| {
+            if id == self.pseudo_root {
+                "<scxml>".to_string()
+            } else {
+                match self.states.iter().find(|state| state.id == id) {
+                    Some(state) => format!("state '{}'", state.name),
+                    None => format!("state #{}", id),
+                }
+            }
+        };
+        let messages: Vec<String> = self
+            .states
+            .iter()
+            // The document-id is set as soon as a state is declared.
+            .filter(|state| state.doc_id == 0)
+            .map(|state| {
+                let mut sources: Vec<StateId> = self
+                    .transitions
+                    .values()
+                    .filter(|transition| transition.target.contains(&state.id))
+                    .map(|transition| transition.source)
+                    .collect();
+                sources.sort_unstable();
+                sources.dedup();
+                let sources: Vec<String> = sources.into_iter().map(describe).collect();
+                if sources.is_empty() {
+                    format!("Unknown state '{}'", state.name)
+                } else {
+                    format!(
+                        "Unknown state '{}', used by {}",
+                        state.name,
+                        sources.join(", ")
+                    )
+                }
+            })
+            .collect();
+        if messages.is_empty() {
+            Ok(())
+        } else {
+            Err(messages.join(". "))
+        }
+    }
+
     /// #Actual implementation:
-    /// TODO
-    /// * check if all state/transition references are correct (all states have a document-id)
-    /// * check if all special scxml conditions are satisfied.
+    /// * check if all state references are correct. The readers do this too, so this fails only for
+    ///   FSMs that were created in other ways.
+    /// * TODO: check if all special scxml conditions are satisfied.
     #[allow(unused_variables)]
     fn valid(&self, datamodel: &mut dyn Datamodel) -> bool {
-        for state in &self.states {
-            if state.doc_id == 0 {
-                #[cfg(feature = "Trace")]
-                self.trace(
-                    datamodel,
-                    format!("Referenced state '{}' is not declared", state.name).as_str(),
-                );
-                return false;
+        match self.check_state_references() {
+            Ok(()) => true,
+            Err(message) => {
+                error!("{}", message);
+                false
             }
         }
-        true
     }
 
     /// #Actual implementation:
@@ -3381,11 +3429,17 @@ impl Fsm {
         // We currently don't check if id and idLocation are exclusive set.
         if !inv.external_id_location.is_empty() {
             // If "idlocation" is specified, we have to store the generated id to this location
-            datamodel.set(
-                inv.external_id_location.as_str(),
-                Data::String(invokeId.clone()),
-                true,
-            );
+            let id = Data::String(invokeId.clone());
+            if let Err(err) = datamodel.set_by_location(inv.external_id_location.as_str(), id) {
+                // Error -> Abort
+                error!("Can't set 'idlocation' of <invoke>: {}", err);
+                #[cfg(feature = "Trace_Method")]
+                {
+                    self.trace_exit_method(datamodel, "invoke", &[]);
+                }
+                datamodel.internal_error_execution();
+                return;
+            }
         }
 
         // The global data must not be locked while the session is started: The start needs to lock the

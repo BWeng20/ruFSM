@@ -76,7 +76,7 @@ The available operators and their meaning
 | `?=`                 | Initialisation | The left side is created and initialized with the result of the right side. Left side specifies a writable variable. |                                                 |
 | `==`                 | Equal          | Results to `true` if the left side is equal to the right side.                                                       |
 | `!=`                 | Not Equal      | Results to `true` if the left side is _not_ equal to the right side.                                                 |
-| `>=`, `<=`, `>`, `<` | Comparison     | Results to `true` if left and right satisfies the condition. Works only on two numeric or two string types.          |
+| `>=`, `<=`, `>`, `<` | Comparison     | Results to `true` if left and right satisfies the condition. Works only on two numeric or two string types, not on `null`. |
 | `/`, `:`             | Division       | Works only on numeric types. Returns a Data::Double. Division by 0 is an error.                                      |
 | `*`                  | Multiplication | Works only on numeric types. Returns a Data::Double if at least one operant is Double, otherwise Data::Integer.      |
 | `+`                  | Aggregation    | Computes the sum for Data::Integer or Data::Double and the aggregation for Data::Map, Data::Array and Data::String.  |
@@ -92,6 +92,9 @@ The result of integer operations must be in the range of a 64-bit signed integer
 
 The right side of _And_ and _Or_ is only evaluated if the left side doesn't already define the result. So it's safe to write
 `isDefined(a) & a == 1`. Assignments, methods and errors on a skipped right side have no effect.
+
+`null` is no value and not the number 0. It can be compared with `==` and `!=`, but `<`, `<=`, `>`, `>=` and calculations
+with numbers result in an error. A `<data>` without a value is `null`, use `default(count, 0) < 5` if it shall count as 0.
 
 The precedence of the operators, starting with the strongest binding. Use brackets to force a different order.
 
@@ -162,6 +165,7 @@ to create and initialize a variable.<br/>
 SCXML also requires that system variables are read-only. To support this, the Datamodel has a "readonly" flag in each
 data-element.
 Assignments with `=` or `?=` to a read-only marked data or to one of its members will fail. New members can't be added.
+Elements that use the name of a system variable, like `<data id="_event">` or `<foreach index="_sessionid">`, raise `error.execution`.
 <br/>
 There is currently no way to set this flag from the expression language.
 

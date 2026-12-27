@@ -11,6 +11,7 @@ use rufsm::common::{info, init_logging, set_debug_output};
 use rufsm::datamodel::expression_engine::RFsmExpressionDatamodel;
 use rufsm::datamodel::{create_global_data_arc, Data};
 use rufsm::expression_engine::parser::ExpressionParser;
+#[cfg(feature = "Trace")]
 use rufsm::tracer::TraceMode;
 
 fn main() {

@@ -559,12 +559,16 @@ impl ExecutableContent for SendParameters {
                 PLATFORM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
             );
 
-            datamodel.set(
-                self.name_location.as_str(),
-                Data::String(generated_id.clone()),
-                true,
-            );
-            Some(generated_id)
+            let id = Data::String(generated_id.clone());
+            let result = datamodel.set_by_location(self.name_location.as_str(), id);
+            let send_id = Some(generated_id);
+            if let Err(err) = result {
+                // W3C: If the evaluation of the arguments produces an error, the message is discarded.
+                error!("Can't set 'idlocation' of <send>: {}", err);
+                datamodel.internal_error_execution_for_event(&send_id, &fsm.caller_invoke_id);
+                return false;
+            }
+            send_id
         };
 
         let target =
@@ -996,6 +1000,9 @@ mod tests {
                 "<invoke type='scxml' src='doesNotExist.scxml'/>",
                 "<invoke type='scxml' src='unknown.extension'/>",
                 "<invoke type='scxml'><content>No SCXML</content></invoke>",
+                // Unknown state
+                "<invoke type='scxml'><content><scxml initial='nowhere'><final id='f'/></scxml></content></invoke>",
+                "<invoke type='scxml'><content><scxml><state id='s'><transition event='x' target='nowhere'/></state></scxml></content></invoke>",
             ] {
                 check("", invoke, "error.communication", "true", "aborted");
             }
@@ -1298,6 +1305,210 @@ mod tests {
                 }
                 let log = Log::new(&Some(&"label".to_string()), str_to_source("unknown"));
                 assert!(log.get_message(datamodel.as_mut()).is_err(), "{}", name);
+            }
+        }
+
+        /// Runs the document in all datamodels, with and without strict mode.
+        fn check_pass(name: &str, xml: &str) {
+            for datamodel in DATAMODELS {
+                for strict in [false, true] {
+                    let mut options = HashMap::new();
+                    if strict {
+                        options.insert("datamodel:ecma:strict", "".to_string());
+                    }
+                    let xml = xml.replace("$DATAMODEL", datamodel);
+                    assert!(
+                        run_test_manual(
+                            name,
+                            &options,
+                            scxml_reader::parse_from_xml(xml).unwrap(),
+                            &Vec::new(),
+                            #[cfg(feature = "Trace")]
+                            TraceMode::STATES,
+                            2000,
+                            &vec!["pass".to_string()],
+                        ),
+                        "{datamodel}, strict {strict}: {name}"
+                    );
+                }
+            }
+        }
+
+        /// The data of \<scxml> gets its value once at the start, with and without "initial".
+        #[test]
+        fn top_level_data_is_initialized_with_all_bindings() {
+            // The data of states is evaluated before the script or if the state is entered.
+            for (binding, m) in [("early", 4), ("late", 11)] {
+                for initial in ["", "initial='s0'"] {
+                    let xml = format!(
+                        r##"<scxml datamodel="$DATAMODEL" binding="{binding}" {initial}>
+  <datamodel><data id="n" expr="3"/><data id="x" expr="0"/><data id="empty"/></datamodel>
+  <script>x = n + 1; n = 10</script>
+  <state id="s0">
+    <transition event="error" target="fail"/>
+    <transition cond="n == 10 &amp;&amp; x == 4" target="s1"/>
+    <transition target="fail"/>
+  </state>
+  <state id="s1">
+    <datamodel><data id="m" expr="n + 1"/></datamodel>
+    <onentry><assign location="x" expr="m"/><assign location="m" expr="0"/></onentry>
+    <transition event="error" target="fail"/>
+    <transition cond="x == {m}" target="s2"/>
+    <transition target="fail"/>
+  </state>
+  <state id="s2">
+    <onentry><raise event="back"/></onentry>
+    <transition event="back" cond="n == 10 &amp;&amp; m == 0" target="pass"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                    );
+                    check_pass(format!("{binding} {initial}").as_str(), xml.as_str());
+                }
+            }
+        }
+
+        /// The id can be stored at all locations that can be used by \<assign>.
+        #[test]
+        fn idlocation_supports_all_locations() {
+            for location in [
+                "v",
+                "unknown",
+                "m.id",
+                "m['id']",
+                "m.other",
+                "m.list[1]",
+                "list[1]",
+            ] {
+                for (content, invoke, event, id) in [
+                    ("<send event='y' idlocation=\"$L\"/>", "", "y", "sendid"),
+                    (
+                        "",
+                        "<invoke type='scxml' idlocation=\"$L\"><content><scxml><final/></scxml></content></invoke>",
+                        "done.invoke",
+                        "invokeid",
+                    ),
+                ] {
+                    let (content, invoke) =
+                        (content.replace("$L", location), invoke.replace("$L", location));
+                    // The generated id contains the name of the state.
+                    let xml = format!(
+                        r##"<scxml datamodel="$DATAMODEL">
+  <datamodel>
+    <data id="v" expr="0"/><data id="list" expr="[1,2,3]"/><data id="m" expr="{{'id':0,'list':[1,2]}}"/>
+  </datamodel>
+  <state id="it's">
+    <onentry><send event="timeout" delay="500ms"/>{content}</onentry>{invoke}
+    <transition event="{event}" cond="_event.{id} == {location} &amp;&amp; _event.{id} != 0" target="pass"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                    );
+                    check_pass(format!("{content}{invoke}").as_str(), xml.as_str());
+                }
+            }
+        }
+
+        /// W3C: If the evaluation of the arguments fails, the message has to be discarded and the
+        /// external service must not be started.
+        #[test]
+        fn failed_idlocation_stops_send_and_invoke() {
+            for location in [
+                "unknown.id",
+                "5",
+                "v +",
+                "_sessionid",
+                "_event",
+                "_ioprocessors.id",
+            ] {
+                for (content, invoke, id) in [
+                    ("<send event='y' idlocation='$L'/><raise event='continued'/>", "", "sendid"),
+                    (
+                        "",
+                        "<invoke type='scxml' idlocation='$L'><content><scxml><final/></scxml></content></invoke>",
+                        "",
+                    ),
+                ] {
+                    let (content, invoke) =
+                        (content.replace("$L", location), invoke.replace("$L", location));
+                    // The errors of <send> contain the id.
+                    let condition = if id.is_empty() {
+                        "v == 0".to_string()
+                    } else {
+                        format!("v == 0 &amp;&amp; _event.{id} &gt; 's0.'")
+                    };
+                    let xml = format!(
+                        r##"<scxml datamodel="$DATAMODEL">
+  <datamodel><data id="v" expr="0"/></datamodel>
+  <state id="s0">
+    <onentry><send event="end" delay="60ms"/>{content}</onentry>{invoke}
+    <transition event="error.execution" cond="{condition}"><assign location="v" expr="1"/></transition>
+    <transition event="end" cond="v == 1" target="pass"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                    );
+                    check_pass(format!("{content}{invoke}").as_str(), xml.as_str());
+                }
+            }
+        }
+
+        /// W3C 5.10: Any attempt to change the value of a system variable has to fail with an error.
+        #[test]
+        fn elements_can_not_change_system_variables() {
+            for (data, content, invoke) in [
+                ("<data id='_sessionid' expr='-77'/>", "", ""),
+                ("<data id='_sessionid'>-77</data>", "", ""),
+                ("<data id='_sessionid'/>", "", ""),
+                ("<data id='_ioprocessors' expr='-77'/>", "", ""),
+                // The name is protected before the first event is processed.
+                ("<data id='_event' expr='-77'/>", "", ""),
+                ("", "<assign location='_sessionid' expr='-77'/>", ""),
+                ("", "<foreach array='[-77]' item='_sessionid'/>", ""),
+                ("", "<foreach array='[1,2]' item='x' index='_sessionid'/>", ""),
+                ("", "<foreach array='[1,2]' item='x' index='_event'/>", ""),
+                ("", "<send event='y' idlocation='_sessionid'/>", ""),
+                ("", "<send event='y' idlocation='_event'/>", ""),
+                (
+                    "",
+                    "",
+                    "<invoke type='scxml' idlocation='_sessionid'><content><scxml><final/></scxml></content></invoke>",
+                ),
+            ] {
+                for binding in ["early", "late"] {
+                    for datamodel in DATAMODELS {
+                        // Real session ids are never negative.
+                        let xml = format!(
+                            r##"<scxml datamodel="{datamodel}" binding="{binding}">
+  <datamodel><data id="n" expr="0"/><data id="x" expr="0"/></datamodel>
+  <state id="s0">
+    <datamodel>{data}</datamodel>
+    <onentry><send event="check" delay="60ms"/>{content}</onentry>{invoke}
+    <transition event="error.execution" cond="_event.name == 'error.execution'"><assign location="n" expr="n + 1"/></transition>
+    <transition event="check" cond="n == 1 &amp;&amp; _sessionid != -77 &amp;&amp; _sessionid &gt; 1 &amp;&amp; _ioprocessors.scxml.location != ''" target="pass"/>
+    <transition event="check" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                        );
+                        assert!(
+                            run_test_manual(
+                                "system_variables",
+                                &HashMap::new(),
+                                scxml_reader::parse_from_xml(xml).unwrap(),
+                                &Vec::new(),
+                                #[cfg(feature = "Trace")]
+                                TraceMode::STATES,
+                                2000,
+                                &vec!["pass".to_string()],
+                            ),
+                            "{datamodel}, {binding}: {data}{content}{invoke}"
+                        );
+                    }
+                }
             }
         }
 

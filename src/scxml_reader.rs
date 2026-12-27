@@ -689,11 +689,22 @@ impl ReaderState {
             .ok_or_else(|| format!("<{}> requires attribute {}", tag, attribute))
     }
 
-    fn read_from_url(&mut self, url_s: &String) -> Result<String, String> {
+    /// True if the path starts with a drive letter, like "C:/test.scxml". It would be a valid URL
+    /// with the scheme "c".
+    fn has_drive_letter(path: &str) -> bool {
+        matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+    }
+
+    /// Reads from a URL or a path. Returns the content and, if it's a local file, the resolved path.\
+    /// The current file isn't changed, as relative paths start at the file that contains them.
+    fn read_from_url(&self, url_s: &str) -> Result<(String, Option<PathBuf>), String> {
+        if Self::has_drive_letter(url_s) {
+            return self.read_from_path(url_s);
+        }
         let url_result = Url::parse(url_s);
         match url_result {
             Ok(url) => match url.scheme().to_ascii_lowercase().as_str() {
-                "file" => self.read_from_relative_path(url.path()),
+                "file" => self.read_from_path(url.path()),
                 &_ => {
                     #[cfg(feature = "Debug_Reader")]
                     debug!("read from URL {}", url);
@@ -701,7 +712,7 @@ impl ReaderState {
                     match resp {
                         Ok(r) => match r.status() {
                             200..=299 => match r.into_string() {
-                                Ok(content) => Ok(content),
+                                Ok(content) => Ok((content, None)),
                                 Err(err) => Err(format!("Failed to load from {}. {}", url_s, err)),
                             },
                             _ => Err(format!(
@@ -721,26 +732,22 @@ impl ReaderState {
                     "{} is not a URI ({}). Try loading as relative path...",
                     url_s, _e
                 );
-                self.read_from_relative_path(url_s.as_str())
+                self.read_from_path(url_s)
             }
         }
     }
 
-    fn read_from_relative_path(&mut self, path: &str) -> Result<String, String> {
+    fn read_from_path(&self, path: &str) -> Result<(String, Option<PathBuf>), String> {
         let file_src = self.get_resolved_path(path)?;
-        self.file.clone_from(&file_src);
-        match File::open(file_src.clone()) {
+        match File::open(&file_src) {
             Ok(mut file) => {
                 let mut buf = String::new();
                 match file.read_to_string(&mut buf) {
-                    Ok(_r) => Ok(buf),
+                    Ok(_r) => Ok((buf, Some(file_src))),
                     Err(e) => Err(e.to_string()),
                 }
             }
-            Err(e) => Err(format!(
-                "Failed to load relative path {:?}: {}",
-                file_src, e
-            )),
+            Err(e) => Err(format!("Failed to load path {:?}: {}", file_src, e)),
         }
     }
 
@@ -842,7 +849,7 @@ impl ReaderState {
             // the value of the data element
 
             match self.read_from_url(src_value) {
-                Ok(source) => {
+                Ok((source, _)) => {
                     #[cfg(feature = "Debug_Reader")]
 
                     debug!("src='{}':\n{}", src_value, source);
@@ -1074,7 +1081,7 @@ impl ReaderState {
             // If the script can not be downloaded within a platform-specific timeout interval,
             // the document is considered non-conformant, and the platform must reject it.
             match self.read_from_url(file_src) {
-                Ok(source) => {
+                Ok((source, _)) => {
                     #[cfg(feature = "Debug_Reader")]
                     debug!("src='{}':\n{}", file_src, source);
                     s.content = self.create_source_moved(source);
@@ -1748,7 +1755,8 @@ impl ReaderState {
 
     fn end_scxml(&mut self) -> R {
         self.set_default_initial(self.fsm.pseudo_root);
-        Ok(())
+        // All states are declared now, also the ones of included files.
+        self.fsm.check_state_references()
     }
 
     fn set_default_initial(&mut self, id: StateId) {
@@ -1877,12 +1885,10 @@ impl ReaderState {
     }
 
     /// Try to resolve the file name relative to the current file or include paths.
-    fn get_resolved_path(&self, ps: &str) -> Result<PathBuf, String> {
-        let mut ps = ps.to_string();
-        while ps.starts_with('\\') || ps.starts_with('/') {
-            ps.remove(0);
-        }
-        let src = Path::new(&ps);
+    /// Searches the path relative to the current file, then relative to the include paths, both
+    /// without leading slashes. At last, it's used as absolute path.
+    fn get_resolved_path(&self, path: &str) -> Result<PathBuf, String> {
+        let src = Path::new(path.trim_start_matches(['\\', '/']));
 
         let to_current = {
             let parent = self.file.parent();
@@ -1904,7 +1910,11 @@ impl ReaderState {
                 }
             }
         }
-        Err(format!("Can not resolve {:?}", ps))
+        let absolute = Path::new(path);
+        if absolute.has_root() && absolute.exists() {
+            return Ok(absolute.to_path_buf());
+        }
+        Err(format!("Can not resolve {:?}", path))
     }
 
     /// Handle a XInclude include element.
@@ -2080,8 +2090,11 @@ pub fn parse_from_url(uri: String, include_paths: &[PathBuf]) -> Result<Box<Fsm>
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
     match rs.read_from_url(&uri) {
-        Ok(source) => {
+        Ok((source, file)) => {
             rs.content = source;
+            if let Some(file) = file {
+                rs.file = file;
+            }
             let r = rs.process();
             match r {
                 Ok(_m) => {
@@ -2306,6 +2319,208 @@ mod tests {
             let r = crate::scxml_reader::parse_from_xml(content.to_string());
             assert!(r.is_err(), "'{}' was accepted", content);
         }
+    }
+
+    #[test]
+    fn unknown_states_should_fail() {
+        for (content, expected) in [
+            (
+                "<state id='a'><transition target='nowhere'/></state>",
+                "Unknown state 'nowhere', used by state 'a'",
+            ),
+            (
+                "<state id='a'><transition event='x' target='b nowhere'/></state><state id='b'/>",
+                "Unknown state 'nowhere', used by state 'a'",
+            ),
+            (
+                "<state id='a' initial='nowhere'><state id='b'/></state>",
+                "Unknown state 'nowhere', used by state 'a'",
+            ),
+            (
+                "<state id='a'><initial><transition target='nowhere'/></initial><state id='b'/></state>",
+                "Unknown state 'nowhere', used by state 'a'",
+            ),
+            (
+                "<state id='a'><history id='h'><transition target='nowhere'/></history>\
+                 <state id='b'/></state>",
+                "Unknown state 'nowhere', used by state 'h'",
+            ),
+            // Names are case-sensitive.
+            (
+                "<state id='a'><transition target='B'/></state><state id='b'/>",
+                "Unknown state 'B', used by state 'a'",
+            ),
+            // All of them are reported.
+            (
+                "<state id='a'><transition event='x' target='n1'/><transition target='n2'/></state>\
+                 <state id='b'><transition target='n1'/></state>",
+                "Unknown state 'n1', used by state 'a', state 'b'. Unknown state 'n2', used by state 'a'",
+            ),
+        ] {
+            let r = crate::scxml_reader::parse_from_xml(format!("<scxml>{}</scxml>", content));
+            assert_eq!(r.err().as_deref(), Some(expected), "{}", content);
+        }
+        let r = crate::scxml_reader::parse_from_xml(
+            "<scxml initial='nowhere'><state id='a'/></scxml>".to_string(),
+        );
+        assert_eq!(
+            r.err().as_deref(),
+            Some("Unknown state 'nowhere', used by <scxml>")
+        );
+    }
+
+    /// States can be used before they are declared, also if they are in different files.
+    #[test]
+    fn states_of_included_files_are_known() {
+        let directory = std::env::temp_dir().join(format!("rufsm_include_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("part.xml"),
+            "<state id='b'><transition event='x' target='c'/></state>",
+        )
+        .unwrap();
+        let parse = |last_state: &str| {
+            crate::scxml_reader::parse_from_xml_with_includes(
+                format!(
+                    "<scxml initial='b'><state id='a'><transition event='x' target='b'/></state>\
+                     <include href='part.xml' parse='text'/><final id='{}'/></scxml>",
+                    last_state
+                ),
+                std::slice::from_ref(&directory),
+            )
+        };
+        let complete = parse("c");
+        let incomplete = parse("d");
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(complete.err(), None);
+        assert_eq!(
+            incomplete.err().as_deref(),
+            Some("Unknown state 'c', used by state 'b'")
+        );
+    }
+
+    /// Relative paths start at the file that contains them, regardless of files loaded before.
+    #[test]
+    fn relative_paths_start_at_the_containing_file() {
+        let directory = std::env::temp_dir().join(format!("rufsm_relative_{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("sub")).unwrap();
+        for (name, content) in [
+            ("sub/a.txt", "1"),
+            ("sub/a.js", "a = 1"),
+            ("b.txt", "2"),
+            ("b.js", "b = 2"),
+            (
+                // Included, so the paths start at "sub".
+                "sub/part.xml",
+                "<state id='part'><datamodel><data id='p1' src='../b.txt'/><data id='p2' src='a.txt'/>\
+                 </datamodel><onentry><script src='a.js'/></onentry></state>",
+            ),
+            (
+                "main.scxml",
+                "<scxml><datamodel><data id='d1' src='sub/a.txt'/><data id='d2' src='b.txt'/></datamodel>\
+                 <state id='s'><onentry><script src='sub/a.js'/><script src='b.js'/></onentry></state>\
+                 <include href='sub/part.xml' parse='text'/>\
+                 <state id='t'><onentry><script src='b.js'/></onentry></state></scxml>",
+            ),
+        ] {
+            std::fs::write(directory.join(name), content).unwrap();
+        }
+        let file = directory.join("main.scxml");
+        let from_file = crate::scxml_reader::parse_from_xml_file(&file, &[]);
+        let from_url = crate::scxml_reader::parse_from_url(file.display().to_string(), &[]);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(from_file.err(), None);
+        assert_eq!(from_url.err(), None);
+    }
+
+    /// Absolute paths without drive letter.
+    #[test]
+    fn paths_with_root_are_absolute() {
+        let file = std::env::current_dir().unwrap().join("test/simple.scxml");
+        // Without the drive on Windows.
+        let path: std::path::PathBuf = file
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::Prefix(_)))
+            .collect();
+        let path = path.display().to_string();
+        for path in [path.clone(), format!("file://{}", path.replace('\\', "/"))] {
+            let r = crate::scxml_reader::parse_from_url(path.clone(), &[]);
+            assert_eq!(r.err(), None, "{}", path);
+        }
+        // Older lookups are still possible: relative to the current file or the include paths.
+        for path in ["/test/simple.scxml", "file:/test/simple.scxml"] {
+            let r = crate::scxml_reader::parse_from_url(path.to_string(), &[]);
+            assert_eq!(r.err(), None, "{}", path);
+        }
+        let r = crate::scxml_reader::parse_from_url(
+            "file:///simple.scxml".to_string(),
+            &[std::path::PathBuf::from("test")],
+        );
+        assert_eq!(r.err(), None);
+
+        let r = crate::scxml_reader::parse_from_url(format!("{}.missing", path), &[]);
+        let message = r.err().unwrap();
+        assert!(message.starts_with("Can not resolve"), "{}", message);
+        assert!(message.contains("simple.scxml.missing"), "{}", message);
+    }
+
+    #[test]
+    fn drive_letters_are_detected() {
+        for path in ["C:/a.scxml", "c:\\a.scxml", "D:a.scxml"] {
+            assert!(super::ReaderState::has_drive_letter(path), "{}", path);
+        }
+        for path in [
+            "http://localhost/a.scxml",
+            "file:a.scxml",
+            "file:///C:/a.scxml",
+            "a.scxml",
+            "a/b:c.scxml",
+            "/a.scxml",
+            "1:a.scxml",
+            "C",
+            "",
+        ] {
+            assert!(!super::ReaderState::has_drive_letter(path), "{}", path);
+        }
+    }
+
+    /// Files can be loaded by absolute Windows paths.
+    #[cfg(windows)]
+    #[test]
+    fn paths_with_drive_letter_are_no_urls() {
+        let directory = std::env::temp_dir().join(format!("rufsm drive {}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("script.js").display().to_string();
+        std::fs::write(&script, "a = 1").unwrap();
+        let document = directory.join("main.scxml").display().to_string();
+        std::fs::write(
+            &document,
+            format!(
+                "<scxml><script src='{}'/><datamodel><data id='d' src='{}'/></datamodel>\
+                 <final id='f'/></scxml>",
+                script,
+                script.replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let results = [
+            document.clone(),
+            document.replace('\\', "/"),
+            document.to_lowercase(),
+        ]
+        .map(|path| (crate::scxml_reader::parse_from_url(path.clone(), &[]), path));
+        let missing = crate::scxml_reader::parse_from_url(document.replace("main", "other"), &[]);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        for (result, path) in results {
+            let fsm = result.unwrap_or_else(|message| panic!("{}: {}", path, message));
+            assert_ne!(fsm.script, 0);
+        }
+        let message = missing.err().unwrap();
+        assert!(message.starts_with("Can not resolve"), "{}", message);
     }
 
     #[test]

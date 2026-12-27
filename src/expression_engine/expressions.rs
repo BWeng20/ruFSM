@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 #[cfg(feature = "Debug")]
 use crate::common::debug;
@@ -20,6 +21,21 @@ pub trait Expression: ToAny + Debug {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult;
     fn is_assignable(&self) -> bool;
     fn get_copy(&self) -> Box<dyn Expression>;
+}
+
+/// Expressions are not modified by the execution, so they can be shared.
+impl Expression for Rc<dyn Expression> {
+    fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
+        self.as_ref().execute(context, allow_undefined)
+    }
+
+    fn is_assignable(&self) -> bool {
+        self.as_ref().is_assignable()
+    }
+
+    fn get_copy(&self) -> Box<dyn Expression> {
+        self.as_ref().get_copy()
+    }
 }
 
 pub fn get_expression_as<T: 'static>(ec: &dyn Expression) -> Option<&T> {
@@ -234,6 +250,14 @@ impl ExpressionVariable {
 impl Expression for ExpressionVariable {
     fn execute(&self, context: &mut GlobalDataLock, allow_undefined: bool) -> ExpressionResult {
         match context.data.get(&self.name) {
+            // A system variable without a value is not bound yet.
+            Some(value)
+                if !allow_undefined
+                    && value.is_readonly()
+                    && matches!(*value.lock().unwrap(), Data::None()) =>
+            {
+                Err(format!("Variable '{}' not found", self.name))
+            }
             Some(value) => Ok(value.clone()),
             None => {
                 if allow_undefined {
@@ -1050,7 +1074,7 @@ mod tests {
     #[test]
     fn division_by_zero_is_an_error() {
         assert_error_results(
-            &["1 / 0", "-1 / 0", "0 / 0", "1 / 0.0", "1.5 : 0", "2 / null"],
+            &["1 / 0", "-1 / 0", "0 / 0", "1 / 0.0", "1.5 : 0"],
             "Division by 0",
         );
         assert_results(&[
@@ -1067,6 +1091,7 @@ mod tests {
             ("1 + null", "'+'"),
             ("null - 1", "'-'"),
             ("null * 2", "'*'"),
+            ("2 / null", "'/'"),
             ("null % 2", "'%'"),
         ] {
             let message = format!("Wrong argument types for {}", operator);

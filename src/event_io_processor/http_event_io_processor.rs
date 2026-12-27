@@ -11,12 +11,14 @@ use std::ops::Deref;
 use std::time::Duration;
 
 use rocket::data::{FromData, Limits};
+use rocket::fairing::AdHoc;
 use rocket::figment::Figment;
 use rocket::form::Form;
 use rocket::http::ContentType;
 use rocket::outcome::Outcome;
 use rocket::response::content::RawHtml;
 use rocket::response::Responder;
+use rocket::tokio::sync::oneshot;
 use rocket::{post, Build, Rocket, Shutdown};
 use rocket::{route, Request, Response};
 use rocket::{routes, Config};
@@ -50,6 +52,30 @@ pub static HTTP_TIMEOUT_ARGUMENT: ArgOption = ArgOption {
 
 /// Used if [HTTP_TIMEOUT_OPTION] is not set.
 pub const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Option for the port of the HTTP server, 0 means any free port.\
+/// The port can't be changed after the start of the server. So this option is only supported by
+/// [FsmExecutor::new_with_options](crate::fsm_executor::FsmExecutor::new_with_options).
+pub const HTTP_PORT_OPTION: &str = "http:port";
+
+pub static HTTP_PORT_ARGUMENT: ArgOption = ArgOption {
+    name: HTTP_PORT_OPTION,
+    with_value: true,
+    required: false,
+};
+
+/// Used if [HTTP_PORT_OPTION] is not set.
+pub const HTTP_DEFAULT_PORT: u16 = 5555;
+
+/// Parses the value of [HTTP_PORT_OPTION].
+pub fn parse_http_port(value: &str) -> Result<u16, String> {
+    value.trim().parse::<u16>().map_err(|_| {
+        format!(
+            "Illegal value '{}' for option '{}', a port number is expected",
+            value, HTTP_PORT_OPTION
+        )
+    })
+}
 
 /// IO Processor to server basic http request. \
 /// See /doc/W3C_SCXML_2024_07_13/index.html#BasicHTTPEventProcessor \
@@ -373,13 +399,59 @@ fn create_server(config: Figment, executor_state: ExecutorStateArc) -> Rocket<Bu
     )
 }
 
+/// Creates the message for a server that could not be started.
+fn get_start_error(port: u16, error: &rocket::Error) -> String {
+    // Rocket panics if the kind of the error isn't checked.
+    match error.kind() {
+        rocket::error::ErrorKind::Bind(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            format!(
+                "The HTTP port {} is already in use. Use the option '{}' to set another one",
+                port, HTTP_PORT_OPTION
+            )
+        }
+        rocket::error::ErrorKind::Bind(err) => {
+            format!("The HTTP port {} can't be used: {}", port, err)
+        }
+        kind => format!("The HTTP server can't be started: {}", kind),
+    }
+}
+
 impl BasicHTTPEventIOProcessor {
+    /// Starts the HTTP server and creates the processor.\
+    /// If the server can't be started, this is only logged and the processor can only send events.
+    /// See also [try_new](Self::try_new).
     pub async fn new(
         ip_addr: IpAddr,
         location_name: &str,
         port: u16,
         execute_state: ExecutorStateArc,
     ) -> BasicHTTPEventIOProcessor {
+        let (processor, result) = Self::start(ip_addr, location_name, port, execute_state).await;
+        if let Err(message) = result {
+            error!("{}", message);
+        }
+        processor
+    }
+
+    /// Starts the HTTP server and creates the processor.\
+    /// Returns an error message if the server can't be started, e.g. if the port is already in use.
+    pub async fn try_new(
+        ip_addr: IpAddr,
+        location_name: &str,
+        port: u16,
+        execute_state: ExecutorStateArc,
+    ) -> Result<BasicHTTPEventIOProcessor, String> {
+        let (processor, result) = Self::start(ip_addr, location_name, port, execute_state).await;
+        result.map(|_| processor)
+    }
+
+    /// Starts the server in the background and waits until it is reachable or has failed.
+    async fn start(
+        ip_addr: IpAddr,
+        location_name: &str,
+        port: u16,
+        execute_state: ExecutorStateArc,
+    ) -> (BasicHTTPEventIOProcessor, Result<(), String>) {
         let es_clone = execute_state.clone();
 
         let figment = rocket::Config::figment();
@@ -393,23 +465,41 @@ impl BasicHTTPEventIOProcessor {
             .merge(("port", port))
             .merge(("shutdown.ctrlc", false));
 
+        let (started_sender, started_receiver) = oneshot::channel();
         let server = create_server(figment, es_clone)
+            .attach(AdHoc::on_liftoff("Started", |server| {
+                // The real port, needed for port 0.
+                let port = server.config().port;
+                Box::pin(async move {
+                    let _ = started_sender.send(port);
+                })
+            }))
             .ignite()
             .await
             .expect("server to launch");
         let shutdown = server.shutdown();
 
-        tokio::spawn(async move { server.launch().await });
-        info!("HTTP server started at {}:{}", ip_addr, port);
+        let mut launch = tokio::spawn(async move { server.launch().await });
+        let result = tokio::select! {
+            Ok(port) = started_receiver => Ok(port),
+            launched = &mut launch => Err(match launched {
+                Ok(Err(err)) => get_start_error(port, &err),
+                Ok(Ok(_)) => "The HTTP server has stopped".to_string(),
+                Err(err) => format!("The HTTP server can't be started: {}", err),
+            }),
+        };
+        let port = *result.as_ref().unwrap_or(&port);
 
-        BasicHTTPEventIOProcessor {
+        let processor = BasicHTTPEventIOProcessor {
             shutdown_guard: shutdown,
             // The base uri for requests.
             location: format!("http://{}:{}/scxml/", location_name, port),
             queues: ExternalQueueContainer::new(),
             executor_state: execute_state,
             timeout: Some(HTTP_DEFAULT_TIMEOUT),
-        }
+        };
+        let result = result.map(|port| info!("HTTP server started at {}:{}", ip_addr, port));
+        (processor, result)
     }
 }
 
@@ -454,6 +544,11 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
                     )
                 })?;
             self.timeout = Some(timeout).filter(|timeout| !timeout.is_zero());
+        } else if name == HTTP_PORT_OPTION {
+            return Err(format!(
+                "Option '{}' can't be changed after the start of the HTTP server",
+                name
+            ));
         }
         Ok(())
     }
@@ -579,7 +674,7 @@ mod tests {
     use crate::datamodel::{create_data_arc, create_global_data_arc};
     #[cfg(all(feature = "xml", feature = "RfsmExpressionModel"))]
     use crate::fsm::FinishMode;
-    use crate::fsm::ScxmlSession;
+    use crate::fsm::{ScxmlSession, ERROR_LIMIT_OPTION};
     use crate::fsm_executor::FsmExecutor;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
@@ -1058,6 +1153,97 @@ mod tests {
         waiting_session.join().unwrap();
         assert!(start.elapsed() >= Duration::from_millis(2500));
         drop((connection1, connection2));
+    }
+
+    /// Creates an executor with the options and returns the location of session #1.
+    fn new_executor(
+        runtime: &tokio::runtime::Runtime,
+        options: &[(&'static str, &str)],
+    ) -> Result<(FsmExecutor, String), String> {
+        let options: HashMap<&str, String> = options
+            .iter()
+            .map(|(name, value)| (*name, value.to_string()))
+            .collect();
+        let executor = runtime.block_on(FsmExecutor::new_with_options(&options))?;
+        let processor = executor.state.lock().unwrap().processors[0].clone();
+        let location = processor.lock().unwrap().get_location(1);
+        Ok((executor, location))
+    }
+
+    #[test]
+    fn port_is_an_option() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let free_port = |listener: TcpListener| listener.local_addr().unwrap().port();
+        let port = free_port(TcpListener::bind("127.0.0.1:0").unwrap());
+
+        let (mut executor, location) = new_executor(
+            &runtime,
+            &[
+                (HTTP_PORT_OPTION, &port.to_string()),
+                (HTTP_TIMEOUT_OPTION, "2"),
+                (ERROR_LIMIT_OPTION, "3"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(location, format!("http://127.0.0.1:{}/scxml/1", port));
+        assert_eq!(executor.state.lock().unwrap().error_limit, 3);
+        // The server is reachable at once.
+        std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+        // The port is in use now.
+        let in_use = format!("The HTTP port {} is already in use", port);
+        let message = new_executor(&runtime, &[(HTTP_PORT_OPTION, &port.to_string())])
+            .err()
+            .unwrap();
+        assert!(message.starts_with(&in_use), "{}", message);
+
+        // Without options for the executor, this is only logged.
+        let address = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let state = FsmExecutor::new_without_io_processor().state;
+        let mut processor = runtime.block_on(BasicHTTPEventIOProcessor::new(
+            address,
+            "127.0.0.1",
+            port,
+            state,
+        ));
+        assert_eq!(processor.get_location(1), location);
+        processor.shutdown();
+        executor.shutdown();
+
+        // Any free port
+        let (mut executor, location) = new_executor(&runtime, &[(HTTP_PORT_OPTION, "0")]).unwrap();
+        let port = location
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|location| location.strip_suffix("/scxml/1"))
+            .map(|port| port.parse::<u16>().unwrap())
+            .unwrap();
+        std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        executor.shutdown();
+    }
+
+    #[test]
+    fn port_option_is_checked() {
+        for (value, port) in [("5556", 5556), (" 80 ", 80), ("0", 0), ("65535", 65535)] {
+            assert_eq!(parse_http_port(value), Ok(port));
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for value in ["", "abc", "-1", "65536", "55.5", "127.0.0.1:80"] {
+            let message = new_executor(&runtime, &[(HTTP_PORT_OPTION, value)])
+                .err()
+                .unwrap();
+            assert!(message.contains(HTTP_PORT_OPTION), "{}", message);
+        }
+        // The other options are checked too.
+        for option in [HTTP_TIMEOUT_OPTION, ERROR_LIMIT_OPTION] {
+            let message = new_executor(&runtime, &[(HTTP_PORT_OPTION, "0"), (option, "abc")])
+                .err()
+                .unwrap();
+            assert!(message.contains(option), "{}", message);
+        }
+        // Too late
+        assert!(new_processor()
+            .set_option(HTTP_PORT_OPTION, "5556")
+            .is_err());
     }
 
     #[test]

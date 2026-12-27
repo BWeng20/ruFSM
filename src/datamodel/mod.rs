@@ -176,6 +176,16 @@ pub trait Datamodel {
 
     fn set_arc(&mut self, name: &str, data: DataArc, allow_undefined: bool);
 
+    /// Stores a value at the location, for example for the attribute "idlocation". Variables are
+    /// created if needed.\
+    /// As for [execute](Datamodel::execute), the caller has to put "error.execution" in the internal
+    /// queue if Err is returned.\
+    /// The default implementation supports only the names of variables.
+    fn set_by_location(&mut self, location: &str, data: Data) -> Result<(), String> {
+        self.set(location, data, true);
+        Ok(())
+    }
+
     // Sets system variable "_event"
     fn set_event(&mut self, event: &Event);
 
@@ -1182,6 +1192,7 @@ impl Data {
         }
     }
 
+    /// Returns true for numbers. "null" is no value, so it isn't the number 0.
     pub fn is_numeric(&self) -> bool {
         match self {
             Data::Integer(_) => true,
@@ -1190,7 +1201,7 @@ impl Data {
             Data::Boolean(_) => false,
             Data::Array(_) => false,
             Data::Map(_) => false,
-            Data::Null() => true,
+            Data::Null() => false,
             Data::Error(_) => false,
             Data::Source(_) => false,
             Data::None() => false,
@@ -1404,18 +1415,22 @@ impl DataStore {
         self.set_undefined_arc(key, create_data_arc(data));
     }
 
-    pub fn set_undefined_arc(&mut self, key: String, data: DataArc) {
+    /// Returns false if the variable is read-only.
+    pub fn set_undefined_arc(&mut self, key: String, data: DataArc) -> bool {
         match self.map.entry(key) {
             Entry::Occupied(mut old) => {
                 if old.get().is_readonly() {
                     #[cfg(feature = "Debug")]
                     debug!("Can't set read-only {}", old.key());
+                    false
                 } else {
                     old.insert(data);
+                    true
                 }
             }
             Entry::Vacant(x) => {
                 x.insert(data);
+                true
             }
         }
     }

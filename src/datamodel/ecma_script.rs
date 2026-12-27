@@ -7,17 +7,22 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::string::ToString;
 
+use boa_engine::ast::expression::Identifier;
+use boa_engine::ast::operations::lexically_declared_names;
+use boa_engine::ast::scope::Scope;
 use boa_engine::context::ContextBuilder;
-use boa_engine::object::builtins::{JsArray, JsMap};
+use boa_engine::interner::Interner;
+use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::object::ObjectInitializer;
+use boa_engine::parser::Parser;
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::value::Type;
 use boa_engine::{
-    js_string, native_function::NativeFunction, Context, JsBigInt, JsError, JsObject, JsValue,
-    Script, Source,
+    js_string, native_function::NativeFunction, Context, JsBigInt, JsError, JsNativeError,
+    JsObject, JsValue, Script, Source,
 };
 use boa_engine::{JsArgs, JsData, JsResult};
-use boa_gc::{empty_trace, Finalize, Trace};
+use boa_gc::{empty_trace, Finalize, Gc, GcRefCell, Trace};
 
 #[cfg(feature = "Debug")]
 use crate::common::debug;
@@ -52,7 +57,12 @@ pub struct ECMAScriptDatamodel {
     pub global_data: GlobalDataArc,
     pub context: Context,
     pub strict_mode: bool,
+    /// Current values of the system variables, see [set_system_variable](Self::set_system_variable).
+    system_variables: HashMap<String, SystemVariable>,
 }
+
+/// The value is shared with the getter of the variable.
+type SystemVariable = Gc<GcRefCell<JsValue>>;
 
 pub struct ECMAScriptDatamodelFactory {}
 
@@ -154,6 +164,31 @@ fn option_to_js_value(val: &Option<String>) -> JsValue {
     }
 }
 
+/// Called for all attempts to change a system variable or one of its members.
+fn reject_change(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(new_read_only_error())
+}
+
+fn new_read_only_error() -> JsError {
+    JsNativeError::typ()
+        .with_message("System variables are read-only")
+        .into()
+}
+
+/// Creates a view of the object that rejects all changes.\
+/// Changes of a frozen object are silently ignored if the script doesn't use strict mode, but W3C
+/// requires an error.
+fn new_read_only_view(object: JsObject, context: &mut Context) -> JsValue {
+    JsProxy::builder(object)
+        .set(reject_change)
+        .define_property(reject_change)
+        .delete_property(reject_change)
+        .set_prototype_of(reject_change)
+        .prevent_extensions(reject_change)
+        .build(context)
+        .into()
+}
+
 #[derive(JsData, Finalize)]
 struct FsmJSWrapper {
     pub global_data: GlobalDataArc,
@@ -177,10 +212,51 @@ impl FsmJSWrapper {
 
 impl ECMAScriptDatamodel {
     pub fn new(global_data: GlobalDataArc) -> ECMAScriptDatamodel {
-        ECMAScriptDatamodel {
+        let mut datamodel = ECMAScriptDatamodel {
             global_data,
             context: ContextBuilder::new().build().unwrap(),
             strict_mode: false,
+            system_variables: HashMap::new(),
+        };
+        // W3C: _event must not be bound until the first event is processed. "typeof _event" is
+        // "undefined" until then, but scripts can't use the name for something else.
+        datamodel.set_system_variable(EVENT_VARIABLE_NAME, JsValue::Undefined);
+        datamodel
+    }
+
+    /// Sets the value of a system variable.\
+    /// *W3C says*:\
+    /// The Processor MUST cause any attempt to change the value of a system variable to fail and MUST
+    /// place the error 'error.execution' on the internal event queue when such an attempt is made.
+    ///
+    /// Read-only properties are not sufficient, as JavaScript ignores the attempt if the script
+    /// doesn't use strict mode. So the variable has a setter that raises an error.
+    fn set_system_variable(&mut self, name: &str, value: JsValue) {
+        if let Some(variable) = self.system_variables.get(name) {
+            *variable.borrow_mut() = value;
+            return;
+        }
+        let variable: SystemVariable = Gc::new(GcRefCell::new(value));
+        let realm = self.context.realm().clone();
+        let getter = NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, variable: &SystemVariable, _ctx| Ok(variable.borrow().clone()),
+            variable.clone(),
+        );
+        let r = self.context.global_object().define_property_or_throw(
+            js_string!(name),
+            // Not configurable, otherwise scripts could replace it, e.g. by "let".
+            PropertyDescriptor::builder()
+                .get(getter.to_js_function(&realm))
+                .set(NativeFunction::from_fn_ptr(reject_change).to_js_function(&realm))
+                .enumerable(false)
+                .configurable(false),
+            &mut self.context,
+        );
+        match r {
+            Ok(_) => {
+                self.system_variables.insert(name.to_string(), variable);
+            }
+            Err(error) => error!("Failed to initialize {}: {}", name, error),
         }
     }
 
@@ -324,7 +400,43 @@ impl ECMAScriptDatamodel {
     }
 
     fn eval(&mut self, source: &Data) -> JsResult<JsValue> {
-        self.context.eval(Source::from_bytes(&source.as_script()))
+        let script = source.as_script();
+        self.check_declarations(&script)?;
+        self.context.eval(Source::from_bytes(&script))
+    }
+
+    /// Returns an error if the script declares a system variable, like "let _event".\
+    /// The engine rejects this too, but only after its parser has registered the name. The system
+    /// variable wouldn't be accessible anymore.
+    fn check_declarations(&self, script: &str) -> JsResult<()> {
+        // Most scripts don't have to be parsed twice.
+        if !["let", "const", "class"].iter().any(|k| script.contains(k))
+            || !self
+                .system_variables
+                .keys()
+                .any(|name| script.contains(name))
+        {
+            return Ok(());
+        }
+        let mut interner = Interner::default();
+        // Syntax errors are reported by the execution.
+        let Ok(ast) = Parser::new(Source::from_bytes(script))
+            .parse_script(&Scope::new_global(), &mut interner)
+        else {
+            return Ok(());
+        };
+        let is_system_variable = |name: &Identifier| {
+            let name = interner.resolve_expect(name.sym()).to_string();
+            self.system_variables.contains_key(&name)
+        };
+        if lexically_declared_names(&ast)
+            .iter()
+            .any(is_system_variable)
+        {
+            Err(new_read_only_error())
+        } else {
+            Ok(())
+        }
     }
 
     /// W3C: The Processor must accept any ECMAScript expression as a value expression.\
@@ -387,14 +499,41 @@ impl ECMAScriptDatamodel {
             .collect()
     }
 
-    fn set_js_property<V>(&mut self, name: &str, value: V)
+    /// Sets a global variable. Returns an error for system variables.
+    fn set_js_property<V>(&mut self, name: &str, value: V) -> JsResult<bool>
     where
         V: Into<JsValue>,
     {
-        _ = self
-            .context
+        self.context
             .global_object()
-            .set(js_string!(name), value, false, &mut self.context);
+            .set(js_string!(name), value, false, &mut self.context)
+    }
+
+    /// Sets a global variable. If this isn't possible, "error.execution" is raised and false returned.
+    fn set_variable<V>(&mut self, name: &str, value: V) -> bool
+    where
+        V: Into<JsValue>,
+    {
+        match self.set_js_property(name, value) {
+            Ok(_) => true,
+            Err(err) => {
+                error!("Can't set '{}': {}", name, err);
+                self.internal_error_execution();
+                false
+            }
+        }
+    }
+
+    /// Creates a function that assigns its argument to the location.\
+    /// The value itself is assigned, no conversion to source code is needed.
+    fn new_setter(&mut self, location: &str) -> JsResult<JsObject> {
+        // Without the inner brackets, "a +" would be a valid location.
+        let source = str_to_source(format!("(function(__$v){{({})=__$v}})", location).as_str());
+        let function = self.eval(&source)?;
+        function
+            .as_callable()
+            .cloned()
+            .ok_or_else(|| JsNativeError::typ().with_message("Illegal location").into())
     }
 
     fn assign_internal(
@@ -598,29 +737,20 @@ impl Datamodel for ECMAScriptDatamodel {
             let ctx = &mut self.context;
 
             // Create I/O-Processor Objects.
-            let io_processors_js = JsMap::new(ctx);
+            let io_processors_js = JsObject::with_object_proto(ctx.intrinsics());
             for (name, processor) in &self.global_data.lock().unwrap().io_processors {
-                let processor_js = JsMap::new(ctx);
+                let processor_js = JsObject::with_object_proto(ctx.intrinsics());
                 let location = js_string!(processor.lock().unwrap().get_location(session_id));
                 _ = processor_js.create_data_property(js_string!("location"), location, ctx);
+                let processor_js = new_read_only_view(processor_js, ctx);
                 _ = io_processors_js.create_data_property(
                     js_string!(name.as_str()),
                     processor_js,
                     ctx,
                 );
             }
-            let r = self.context.global_object().define_property_or_throw(
-                js_string!(SYS_IO_PROCESSORS),
-                PropertyDescriptor::builder()
-                    .configurable(true)
-                    .enumerable(false)
-                    .writable(false)
-                    .value(io_processors_js),
-                &mut self.context,
-            );
-            if let Err(error) = r {
-                error!("Failed to initialize {}: {}", SYS_IO_PROCESSORS, error);
-            }
+            let io_processors_js = new_read_only_view(io_processors_js, ctx);
+            self.set_system_variable(SYS_IO_PROCESSORS, io_processors_js);
         }
     }
 
@@ -629,7 +759,7 @@ impl Datamodel for ECMAScriptDatamodel {
             if set_data {
                 // The lock is held until the end of the "else" branch, so lock only once.
                 let data_guard = value.lock().unwrap();
-                if let Data::Source(src) = data_guard.deref() {
+                let js_value = if let Data::Source(src) = data_guard.deref() {
                     if !src.is_empty() {
                         // The data from state-data needs to be evaluated
                         let rs = if src.is_text {
@@ -638,9 +768,7 @@ impl Datamodel for ECMAScriptDatamodel {
                             self.eval_expression(data_guard.deref())
                         };
                         match rs {
-                            Ok(val) => {
-                                self.set_js_property(name.as_str(), val);
-                            }
+                            Ok(val) => val,
                             Err(err) => {
                                 error!("Error on Initialize '{}': {}", name, err);
                                 // W3C says:
@@ -648,41 +776,34 @@ impl Datamodel for ECMAScriptDatamodel {
                                 // the environment) is not a legal data value, the SCXML Processor MUST
                                 // raise place error.execution in the internal event queue and MUST
                                 // create an empty data element in the data model with the specified id.
-                                self.set_js_property(name.as_str(), JsValue::Undefined);
                                 self.internal_error_execution();
+                                JsValue::Undefined
                             }
                         }
                     } else {
-                        self.set_js_property(name.as_str(), JsValue::Null);
-                    };
+                        JsValue::Null
+                    }
                 } else {
-                    let ds = self.data_value_to_js(data_guard.deref());
-                    self.set_js_property(name.as_str(), ds);
-                }
+                    self.data_value_to_js(data_guard.deref())
+                };
+                self.set_variable(name.as_str(), js_value);
             } else {
-                self.set_js_property(name.as_str(), JsValue::Undefined);
+                // If this fails, the error is raised later with the value.
+                _ = self.set_js_property(name.as_str(), JsValue::Undefined);
             }
         }
     }
 
     fn initialize_read_only_arc(&mut self, name: &str, value: DataArc) {
-        let r = self.context.global_object().define_property_or_throw(
-            js_string!(name),
-            PropertyDescriptor::builder()
-                .configurable(true)
-                .enumerable(false)
-                .writable(false)
-                .value(self.data_arc_to_js(&value)),
-            &mut self.context,
-        );
-        if let Err(error) = r {
-            error!("Failed to initialize read only {}: {}", name, error);
-        }
+        let value = self.data_arc_to_js(&value);
+        self.set_system_variable(name, value);
     }
 
     fn set_arc(&mut self, name: &str, data: DataArc, allow_undefined: bool) {
         let v = self.data_arc_to_js(&data);
-        self.set_js_property(name, v);
+        if !self.set_variable(name, v) {
+            return;
+        }
         if allow_undefined {
             self.global_data
                 .lock()
@@ -696,6 +817,22 @@ impl Datamodel for ECMAScriptDatamodel {
                 .data
                 .set_arc(name.to_string(), data);
         }
+    }
+
+    fn set_by_location(&mut self, location: &str, data: Data) -> Result<(), String> {
+        let value = self.data_value_to_js(&data);
+        // Strict mode doesn't allow to create variables.
+        if self.strict_mode {
+            self.context.strict(false);
+        }
+        let setter = self.new_setter(location);
+        if self.strict_mode {
+            self.context.strict(true);
+        }
+        setter
+            .and_then(|setter| setter.call(&JsValue::undefined(), &[value], &mut self.context))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     fn set_event(&mut self, event: &crate::fsm::Event) {
@@ -766,27 +903,10 @@ impl Datamodel for ECMAScriptDatamodel {
         );
 
         let event_object = event_object_initializer.build();
-        let r = self
-            .context
-            .global_object()
-            .delete_property_or_throw(js_string!(EVENT_VARIABLE_NAME), &mut self.context);
-        if let Err(error) = r {
-            error!("Failed to delete exiting event: {}", error);
-        }
-
-        let r = self.context.global_object().define_property_or_throw(
-            js_string!(EVENT_VARIABLE_NAME),
-            PropertyDescriptor::builder()
-                .configurable(true)
-                .enumerable(false)
-                .writable(false)
-                .value(event_object),
-            &mut self.context,
-        );
-
-        if let Err(error) = r {
-            error!("Failed to set event: {}", error);
-        }
+        // The content of "data" can be changed: "x = _event.data" is no copy in JavaScript, so scripts
+        // couldn't work with the received objects otherwise.
+        let event_object = new_read_only_view(event_object, &mut self.context);
+        self.set_system_variable(EVENT_VARIABLE_NAME, event_object);
     }
 
     fn assign(self: &mut ECMAScriptDatamodel, left_expr: &Data, right_expr: &Data) -> bool {
@@ -859,12 +979,7 @@ impl Datamodel for ECMAScriptDatamodel {
         if !self.assign_internal(item_name, "null", true) {
             return false;
         }
-        // Assigns the value itself, no conversion to source code is needed.
-        let source = str_to_source(format!("(function(__$v){{{}=__$v}})", item_name).as_str());
-        let set_item = self
-            .eval(&source)
-            .ok()
-            .and_then(|f| f.as_callable().cloned());
+        let set_item = self.new_setter(item_name).ok();
 
         for (idx, item) in items.into_iter().enumerate() {
             #[cfg(feature = "Debug")]
@@ -879,8 +994,8 @@ impl Datamodel for ECMAScriptDatamodel {
                 self.internal_error_execution();
                 return false;
             }
-            if !index.is_empty() {
-                self.set_js_property(index, idx as i64);
+            if !index.is_empty() && !self.set_variable(index, idx as i64) {
+                return false;
             }
             if !execute_body(self) {
                 return false;
@@ -920,6 +1035,7 @@ impl Datamodel for ECMAScriptDatamodel {
 mod tests {
     use crate::datamodel::ecma_script::ECMA_STRICT_OPTION;
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use log::info;
 
@@ -927,8 +1043,10 @@ mod tests {
     use crate::actions::Action;
     use crate::datamodel::{
         create_data_arc, create_global_data_arc, str_to_source, Data, Datamodel,
+        SESSION_ID_VARIABLE_NAME, SESSION_NAME_VARIABLE_NAME,
     };
-    use crate::fsm::{Event, Fsm, GlobalData};
+    use crate::event_io_processor::scxml_event_io_processor::ScxmlEventIOProcessor;
+    use crate::fsm::{Event, Fsm, GlobalData, ParamPair};
     use crate::scxml_reader;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
@@ -984,6 +1102,213 @@ mod tests {
                 "{}",
                 text
             );
+        }
+    }
+
+    /// Creates a datamodel with all system variables and a current event.
+    fn new_with_system_variables(strict: bool) -> ECMAScriptDatamodel {
+        let mut ec = ECMAScriptDatamodel::new(create_global_data_arc(
+            #[cfg(feature = "Trace")]
+            TraceMode::NONE,
+        ));
+        if strict {
+            ec.set_option("ecma:strict", "");
+        }
+        ec.initialize_read_only(SESSION_ID_VARIABLE_NAME, Data::Integer(1));
+        ec.initialize_read_only(SESSION_NAME_VARIABLE_NAME, Data::String("test".to_string()));
+        ec.global().lock().unwrap().io_processors.insert(
+            "scxml".to_string(),
+            Arc::new(Mutex::new(Box::new(ScxmlEventIOProcessor::new()))),
+        );
+        ec.set_ioprocessors();
+        ec
+    }
+
+    fn set_test_event(ec: &mut ECMAScriptDatamodel, name: &str) {
+        let mut event = Event::new_simple(name);
+        event.param_values = Some(vec![ParamPair::new_moved(
+            "k".to_string(),
+            create_test_map(),
+        )]);
+        ec.set_event(&event);
+    }
+
+    /// W3C 5.10: Any attempt to change the value of a system variable has to fail with an error.
+    #[test]
+    fn system_variables_are_read_only() {
+        const SNAPSHOT: &str =
+            "[typeof _event, _event.name, _event.type, JSON.stringify(_event.data),
+            'extra' in _event, _sessionid, _name, typeof _ioprocessors, Object.keys(_ioprocessors),
+            _ioprocessors.scxml.location, Object.keys(_ioprocessors.scxml)].join()";
+        for strict in [false, true] {
+            for (script, has_error) in [
+                ("_sessionid = 77", true),
+                ("_sessionid++", true),
+                ("_name = 'x'", true),
+                ("_ioprocessors = 5", true),
+                ("_event = 5", true),
+                ("this._event = 5", true),
+                ("var _event = 5", true),
+                ("let _event = 5", true),
+                ("const _name = 5", true),
+                ("class _sessionid {}", true),
+                ("let a = 1, _event = 5", true),
+                ("let {_event} = {_event: 5}", true),
+                ("function _name() {}", true),
+                ("Object.defineProperty(this, '_name', {value: 'x'})", true),
+                // Members
+                ("_event.name = 'x'", true),
+                ("_event['name'] = 'x'", true),
+                ("_event.data = 5", true),
+                ("_event.extra = 1", true),
+                ("delete _event.data", true),
+                ("Object.defineProperty(_event, 'extra', {value: 1})", true),
+                ("Object.setPrototypeOf(_event, {extra: 1})", true),
+                ("var e = _event; e.name = 'x'", true),
+                ("_ioprocessors.extra = 1", true),
+                ("delete _ioprocessors.scxml", true),
+                ("_ioprocessors.scxml.location = 'x'", true),
+                ("_ioprocessors['scxml'].extra = 1", true),
+                // Without strict mode, JavaScript ignores these.
+                ("delete _event", strict),
+                ("delete this._sessionid", strict),
+            ] {
+                let mut ec = new_with_system_variables(strict);
+                set_test_event(&mut ec, "first");
+                let get_snapshot = |ec: &mut ECMAScriptDatamodel| {
+                    ec.execute_expression(&str_to_source(SNAPSHOT))
+                        .map(|value| value.lock().unwrap().to_string())
+                };
+                let expected = get_snapshot(&mut ec);
+                assert!(expected.is_ok());
+
+                let result = ec.execute(&str_to_source(script));
+                assert_eq!(
+                    result.is_err(),
+                    has_error,
+                    "{} (strict: {})",
+                    script,
+                    strict
+                );
+                assert_eq!(get_snapshot(&mut ec), expected, "{}", script);
+
+                // The next events are still available.
+                set_test_event(&mut ec, "second");
+                assert_eq!(
+                    ec.execute_condition(&str_to_source("_event.name === 'second'")),
+                    Ok(true),
+                    "{}",
+                    script
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn system_variables_can_be_read() {
+        for strict in [false, true] {
+            let mut ec = new_with_system_variables(strict);
+            // W3C 5.10: _event is not bound before the first event, but the name is protected.
+            for (script, expected) in [
+                ("typeof _event === 'undefined'", Ok(true)),
+                (
+                    "typeof _sessionid === 'number' && _name === 'test'",
+                    Ok(true),
+                ),
+            ] {
+                assert_eq!(ec.execute_condition(&str_to_source(script)), expected);
+            }
+            assert!(ec.execute(&str_to_source("let _event = 5")).is_err());
+
+            set_test_event(&mut ec, "first");
+            for script in [
+                "var e = _event; var data = _event.data; e === _event",
+                "_event.name === 'first' && 'name' in _event && !('extra' in _event)",
+                "_event.sendid === undefined",
+                "Object.keys(_ioprocessors).join() === 'scxml'",
+                "(function() { var r = ''; for (var k in _ioprocessors) { r += k; } return r; })() === 'scxml'",
+                "_ioprocessors['scxml'].location === _ioprocessors.scxml.location",
+                "typeof _ioprocessors.scxml.location === 'string'",
+                // Local variables are something else.
+                "{ let _event = 5; } _event.name === 'first'",
+                "(function() { let _event = 5; return _event; })() === 5",
+                "(function(_event) { _event = 5; return _event; })(1) === 5",
+                // The data belongs to the script.
+                "(function() { data.k.a = 5; data.extra = 1; return _event.data.k.a; })() === 5",
+            ] {
+                assert_eq!(
+                    ec.execute(&str_to_source(script))
+                        .map(|value| value.lock().unwrap().to_string()),
+                    Ok("true".to_string()),
+                    "{} (strict: {})",
+                    script,
+                    strict
+                );
+            }
+            // Old events are not changed by new ones.
+            set_test_event(&mut ec, "second");
+            assert_eq!(
+                ec.execute_condition(&str_to_source(
+                    "e.name === 'first' && _event.name === 'second' && _event.data.extra === undefined"
+                )),
+                Ok(true)
+            );
+            // The complete event can be sent to other sessions.
+            let event = ec.execute_expression(&str_to_source("_event")).unwrap();
+            let guard = event.lock().unwrap();
+            let Data::Map(members) = &*guard else {
+                panic!("Event was converted to {}", guard);
+            };
+            assert_eq!(members["name"].lock().unwrap().to_string(), "second");
+            assert!(members.contains_key("data"));
+        }
+    }
+
+    /// Elements that write to variables.
+    #[test]
+    fn elements_can_not_change_system_variables() {
+        // Real session ids are never negative.
+        for (data, content, invoke) in [
+            ("<data id='_sessionid' expr='-77'/>", "", ""),
+            ("<data id='_sessionid'>-77</data>", "", ""),
+            ("", "<assign location='_sessionid' expr='-77'/>", ""),
+            ("", "<foreach array='[-77]' item='_sessionid'/>", ""),
+            ("", "<foreach array='[1]' item='i' index='_sessionid'/>", ""),
+            ("", "<send event='x' idlocation='_sessionid'/>", ""),
+            (
+                "",
+                "",
+                "<invoke type='scxml' idlocation='_sessionid'><content><scxml><final/></scxml></content></invoke>",
+            ),
+        ] {
+            for strict in [false, true] {
+                let fsm = scxml_reader::parse_from_xml(format!(
+                    "<scxml datamodel='ecmascript'><datamodel><data id='i'/>{data}</datamodel>
+                       <state id='s'>
+                         <onentry><send event='timeout' delay='500ms'/>{content}</onentry>{invoke}
+                         <transition event='error.execution' cond=\"typeof _sessionid === 'number' &amp;&amp; _sessionid !== -77\" target='pass'/>
+                         <transition event='timeout' target='fail'/>
+                       </state><final id='pass'/><final id='fail'/></scxml>"
+                ))
+                .unwrap();
+                let mut options = HashMap::new();
+                if strict {
+                    options.insert(ECMA_STRICT_OPTION, "".to_string());
+                }
+                assert!(
+                    run_test_manual(
+                        "read_only",
+                        &options,
+                        fsm,
+                        &Vec::new(),
+                        #[cfg(feature = "Trace")]
+                        TraceMode::NONE,
+                        2000u64,
+                        &vec!["pass".to_string()],
+                    ),
+                    "{data}{content}{invoke} (strict: {strict})"
+                );
+            }
         }
     }
 

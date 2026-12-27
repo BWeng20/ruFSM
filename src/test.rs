@@ -1,7 +1,17 @@
 //! Functions for automated test of FSMs.
 
 use std::collections::HashMap;
+#[cfg(any(
+    feature = "serializer",
+    feature = "json-config",
+    feature = "yaml-config"
+))]
 use std::fs::File;
+#[cfg(any(
+    feature = "serializer",
+    feature = "json-config",
+    feature = "yaml-config"
+))]
 use std::io::BufReader;
 #[cfg(feature = "yaml-config")]
 use std::io::Read;
