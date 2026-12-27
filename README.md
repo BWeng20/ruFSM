@@ -58,6 +58,7 @@ This results in a minimal release binary size of approximately **1.4 MiB**.
 | Trace_State  | Enables tracing of state changes in the FSM.        |                | [^2]                                |
 | Trace_Event  | Enables tracing of events in the FSM.               |                | [^2]                                |
 | Trace_Records | Adds structured traces for programs, see [Tracer](#tracer). Includes `Trace_State` and `Trace_Event`. | serde, serde_json | |
+| TraceServer  | Adds a WebSocket server to monitor the sessions, see [Tracer](#tracer). Includes `Trace_Records`. | tokio-tungstenite | |
 | Debug_Reader | Enables extensive debug output for the SCXML reader.|                | _don't use it!_                     |
 | Debug        | Enables additional internal debug output.           |                | _don't use it!_                     |
 
@@ -78,8 +79,10 @@ Then you can build the main FSM crate without `xml`.
 
 The Tracer module can be used to monitor the FSM.<br/>
 
-The default-tracer simply prints the traced actions. If the Remote-Trace-Server-Feature is enabled, a Server is 
-started that can be used by remote-clients (_to be done_).
+The default-tracer simply prints the traced actions.
+
+With the feature `TraceServer`, the `fsm` tool supports the option `-trace:port <number>`. It starts a WebSocket server that sends
+the sessions, their states and all traces to local clients, see [Trace Protocol](doc/TraceProtocol.md).
 
 The Tracer has different flags to control what is traced, see Enum [TraceMode](src/tracer/mod.rs) for details.
 
@@ -154,7 +157,7 @@ For the detailed test process see [Test Readme](test/w3c/README.md) and for the 
 
 ## To-Dos:
 
-+ Implement the Trace-Server to bind IDEs to the runtime.
++ Extend the Trace-Server to control the runtime from IDEs.
 + Design and implement some meaning full I/O-processor as the "basic-html" is not usable for production.
   + MQTT?
   + REST-API?

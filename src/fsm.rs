@@ -1158,6 +1158,9 @@ pub struct GlobalData {
     /// Invoked Sessions. Key: InvokeId.
     pub child_sessions: HashMap<InvokeId, ScxmlSession>,
 
+    /// Invokes that were cancelled by this session. Events from them have to be ignored.
+    cancelled_invokes: HashSet<InvokeId>,
+
     /// Set if this FSM was created as result of some invoke.
     pub caller_invoke_id: Option<InvokeId>,
     pub parent_session_id: Option<SessionId>,
@@ -1205,6 +1208,7 @@ impl GlobalData {
             error_count: 0,
             externalQueue: BlockingQueue::new(),
             child_sessions: HashMap::new(),
+            cancelled_invokes: HashSet::new(),
             caller_invoke_id: None,
             parent_session_id: None,
             session_id: 0,
@@ -1893,11 +1897,9 @@ impl Fsm {
                             //    Once it cancels the invoked session, the Processor MUST ignore any events
                             //    it receives from that session. In particular it MUST NOT not insert them
                             //    into the external event queue of the invoking session.
-                            // Check if the session is active.
-                            if get_global!(datamodel)
-                                .child_sessions
-                                .contains_key(invoke_id)
-                            {
+                            // Other unknown ids are legal: If the sender was invoked by some
+                            // other session, the event contains the id of that invocation.
+                            if !get_global!(datamodel).cancelled_invokes.contains(invoke_id) {
                                 externalEvent = externalEventTmp;
                                 break;
                             } else {
@@ -3531,9 +3533,10 @@ impl Fsm {
                 session.state_id = Some(state_id);
                 session.invoke_doc_id = inv.doc_id;
 
-                get_global!(datamodel)
-                    .child_sessions
-                    .insert(invokeId, session);
+                let mut global = get_global!(datamodel);
+                // The same id can be used again if the state is entered again.
+                global.cancelled_invokes.remove(&invokeId);
+                global.child_sessions.insert(invokeId, session);
             }
             Err(error) => {
                 error!("Execute of '{}' failed: {}", src, error);
@@ -3557,7 +3560,11 @@ impl Fsm {
     ) {
         #[cfg(feature = "Trace_Method")]
         self.trace_enter_method(datamodel, "cancelInvoke", &[]);
-        get_global!(datamodel).child_sessions.remove(invoke_id);
+        {
+            let mut global = get_global!(datamodel);
+            global.child_sessions.remove(invoke_id);
+            global.cancelled_invokes.insert(invoke_id.clone());
+        }
         datamodel.send(
             SCXML_EVENT_PROCESSOR_SHORT_TYPE,
             &Data::String(format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, session_id)),

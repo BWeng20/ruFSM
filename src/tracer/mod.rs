@@ -1,7 +1,13 @@
 //! The Tracer module, monitoring and remote-control.
 
 #[cfg(feature = "Trace_Records")]
+pub mod fsm_model;
+#[cfg(feature = "Trace_Records")]
+pub mod trace_connection;
+#[cfg(feature = "Trace_Records")]
 pub mod trace_records;
+#[cfg(feature = "TraceServer")]
+pub mod trace_server;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

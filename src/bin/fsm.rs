@@ -1,6 +1,7 @@
 //! Demonstration and Test application.
 //! Usage:
 //!    rfsm \<scxml-file\> \[-trace flag\] \[-error:limit number\] \[-http:port number\] \[-http:timeout seconds\]
+//!         \[-trace:port number\] \[-trace:token text\]
 extern crate core;
 
 use std::io::{stdout, BufRead, Write};
@@ -21,6 +22,10 @@ use rufsm::fsm::{Event, EventType, ERROR_LIMIT_ARGUMENT};
 use rufsm::fsm_executor::FsmExecutor;
 #[cfg(feature = "xml")]
 use rufsm::scxml_reader::INCLUDE_PATH_ARGUMENT_OPTION;
+#[cfg(feature = "TraceServer")]
+use rufsm::tracer::trace_server::{
+    start_from_arguments, TRACE_PORT_ARGUMENT, TRACE_TOKEN_ARGUMENT,
+};
 #[cfg(feature = "Trace")]
 use rufsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 
@@ -124,6 +129,10 @@ async fn main_internal() {
         &HTTP_PORT_ARGUMENT,
         #[cfg(feature = "BasicHttpEventIOProcessor")]
         &HTTP_TIMEOUT_ARGUMENT,
+        #[cfg(feature = "TraceServer")]
+        &TRACE_PORT_ARGUMENT,
+        #[cfg(feature = "TraceServer")]
+        &TRACE_TOKEN_ARGUMENT,
     ]);
 
     #[cfg(feature = "Trace")]
@@ -137,6 +146,16 @@ async fn main_internal() {
         println!("Missing argument. Please specify one or more scxml file");
         process::exit(1);
     }
+
+    // Has to be started before the sessions, otherwise they are not traced.
+    #[cfg(feature = "TraceServer")]
+    let _trace_server = match start_from_arguments(&named_opt) {
+        Ok(server) => server,
+        Err(message) => {
+            error!("{}", message);
+            process::exit(1);
+        }
+    };
 
     let mut executor = match FsmExecutor::new_with_options(&named_opt).await {
         Ok(executor) => executor,

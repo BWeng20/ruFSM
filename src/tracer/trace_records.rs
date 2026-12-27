@@ -1,8 +1,8 @@
 //! Structured traces, to be used by programs like a trace server.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::datamodel::data_to_json;
 use crate::fsm::{Event, Fsm, SessionId, State, Transition};
+use crate::tracer::fsm_model::FsmModel;
 use crate::tracer::{DefaultTracerFactory, TraceMode, Tracer, TracerFactory};
 
 /// A single trace of a session.
@@ -124,19 +125,85 @@ impl From<&Event> for TraceEvent {
     }
 }
 
+/// Number of ended sessions that are kept by the [TraceHistory].
+const MAX_ENDED_SESSIONS: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionPhase {
+    Running,
+    Ended,
+    /// Aborted by a panic.
+    Failed,
+}
+
+/// Current status of a session, as result of all its traces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatus {
+    pub session: SessionId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Set if the session was started by an \<invoke\>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoke_id: Option<String>,
+    pub phase: SessionPhase,
+    /// Names of the active states in the order they were entered.
+    pub active_states: Vec<String>,
+}
+
 #[derive(Debug)]
+struct SessionEntry {
+    status: SessionStatus,
+    model: Arc<FsmModel>,
+}
+
+#[derive(Debug, Default)]
 struct HistoryState {
     last_sequence: u64,
     records: VecDeque<Arc<TraceRecord>>,
+    sessions: BTreeMap<SessionId, SessionEntry>,
+    ended_sessions: VecDeque<SessionId>,
 }
 
-/// Keeps the last records of all sessions.\
+impl HistoryState {
+    fn update_session(&mut self, session: SessionId, content: &TraceContent) {
+        let Some(SessionEntry { status, .. }) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        match content {
+            TraceContent::StateEntered { state } => status.active_states.push(state.clone()),
+            TraceContent::StateExited { state } => status.active_states.retain(|s| s != state),
+            TraceContent::SessionEnded { failed } => {
+                status.phase = if *failed {
+                    SessionPhase::Failed
+                } else {
+                    SessionPhase::Ended
+                };
+                self.ended_sessions.push_back(session);
+                if self.ended_sessions.len() > MAX_ENDED_SESSIONS {
+                    if let Some(oldest) = self.ended_sessions.pop_front() {
+                        self.sessions.remove(&oldest);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keeps the last records of all sessions and the current status of the sessions.\
 /// Sessions are never blocked by slow readers. If a reader is too slow, it misses the oldest records.
 #[derive(Debug)]
 pub struct TraceHistory {
     capacity: usize,
     state: Mutex<HistoryState>,
     changed: Condvar,
+    #[cfg(feature = "TraceServer")]
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl TraceHistory {
@@ -144,16 +211,50 @@ impl TraceHistory {
     pub fn new(capacity: usize) -> TraceHistory {
         TraceHistory {
             capacity: capacity.max(1),
-            state: Mutex::new(HistoryState {
-                last_sequence: 0,
-                records: VecDeque::new(),
-            }),
+            state: Mutex::new(HistoryState::default()),
             changed: Condvar::new(),
+            #[cfg(feature = "TraceServer")]
+            changes: tokio::sync::watch::Sender::new(()),
         }
     }
 
-    pub fn add(&self, session: SessionId, content: TraceContent) {
+    /// Adds the start of a session.
+    pub fn add_session(&self, session: SessionId, fsm: &Fsm) {
+        let status = SessionStatus {
+            session,
+            name: fsm.name.clone(),
+            file: fsm.file.clone(),
+            parent: fsm.parent_session_id,
+            invoke_id: fsm.caller_invoke_id.clone(),
+            phase: SessionPhase::Running,
+            active_states: Vec::new(),
+        };
+        let content = TraceContent::SessionStarted {
+            name: fsm.name.clone(),
+            file: fsm.file.clone(),
+            datamodel: fsm.datamodel.clone(),
+            parent: fsm.parent_session_id,
+            invoke_id: fsm.caller_invoke_id.clone(),
+        };
+        let model = Arc::new(FsmModel::new(fsm));
         let mut state = self.state.lock().unwrap();
+        state
+            .sessions
+            .insert(session, SessionEntry { status, model });
+        self.add_record(state, session, content);
+    }
+
+    pub fn add(&self, session: SessionId, content: TraceContent) {
+        self.add_record(self.state.lock().unwrap(), session, content);
+    }
+
+    fn add_record(
+        &self,
+        mut state: MutexGuard<HistoryState>,
+        session: SessionId,
+        content: TraceContent,
+    ) {
+        state.update_session(session, &content);
         state.last_sequence += 1;
         let record = TraceRecord {
             sequence: state.last_sequence,
@@ -167,12 +268,44 @@ impl TraceHistory {
         state.records.push_back(Arc::new(record));
         drop(state);
         self.changed.notify_all();
+        #[cfg(feature = "TraceServer")]
+        self.changes.send_replace(());
     }
 
     /// Gets all kept records after the specified sequence number, 0 for all.\
     /// If the first one is not the direct successor, records were lost.
     pub fn read_after(&self, sequence: u64) -> Vec<Arc<TraceRecord>> {
-        Self::records_after(&self.state.lock().unwrap(), sequence)
+        self.read_some_after(sequence, usize::MAX)
+    }
+
+    /// Same as [read_after](TraceHistory::read_after), but returns only the first records.
+    pub fn read_some_after(&self, sequence: u64, max: usize) -> Vec<Arc<TraceRecord>> {
+        Self::records_after(&self.state.lock().unwrap(), sequence, max)
+    }
+
+    /// Sequence number of the last record, 0 if there was none.
+    pub fn last_sequence(&self) -> u64 {
+        self.state.lock().unwrap().last_sequence
+    }
+
+    /// Gets the status of all running and of the last ended sessions, together with the sequence
+    /// number of the last considered record.
+    pub fn snapshot(&self) -> (u64, Vec<SessionStatus>) {
+        let state = self.state.lock().unwrap();
+        let sessions = state.sessions.values().map(|s| s.status.clone()).collect();
+        (state.last_sequence, sessions)
+    }
+
+    /// Gets the model of a session of the [snapshot](TraceHistory::snapshot).
+    pub fn model(&self, session: SessionId) -> Option<Arc<FsmModel>> {
+        let state = self.state.lock().unwrap();
+        state.sessions.get(&session).map(|s| s.model.clone())
+    }
+
+    /// Is marked as changed after each new record.
+    #[cfg(feature = "TraceServer")]
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Same as [read_after](TraceHistory::read_after), but waits until there is at least one record.
@@ -183,13 +316,13 @@ impl TraceHistory {
             .changed
             .wait_timeout_while(guard, timeout, |state| state.last_sequence <= sequence)
             .unwrap();
-        Self::records_after(&guard, sequence)
+        Self::records_after(&guard, sequence, usize::MAX)
     }
 
-    fn records_after(state: &HistoryState, sequence: u64) -> Vec<Arc<TraceRecord>> {
+    fn records_after(state: &HistoryState, sequence: u64, max: usize) -> Vec<Arc<TraceRecord>> {
         let missing = state.last_sequence.saturating_sub(sequence) as usize;
         let skip = state.records.len().saturating_sub(missing);
-        state.records.iter().skip(skip).cloned().collect()
+        state.records.iter().skip(skip).take(max).cloned().collect()
     }
 }
 
@@ -237,14 +370,7 @@ impl Tracer for RecordTracer {
     }
 
     fn session_started(&self, session_id: SessionId, fsm: &Fsm) {
-        let content = TraceContent::SessionStarted {
-            name: fsm.name.clone(),
-            file: fsm.file.clone(),
-            datamodel: fsm.datamodel.clone(),
-            parent: fsm.parent_session_id,
-            invoke_id: fsm.caller_invoke_id.clone(),
-        };
-        self.history.add(session_id, content);
+        self.history.add_session(session_id, fsm);
         self.inner.session_started(session_id, fsm);
     }
 
