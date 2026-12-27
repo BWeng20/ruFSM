@@ -73,6 +73,13 @@ impl ScxmlEventIOProcessor {
                         &event,
                     );
                 }
+                // W3C: The set of SCXML sessions that are accessible to a given SCXML Processor is
+                // platform-dependent.
+                if !executor.is_accessible(session_id) {
+                    error!("Can't send to session {} of another run", session_id);
+                    global_data_lock.enqueue_internal(Event::error_communication(&event));
+                    return false;
+                }
                 match executor.send_to_session(session_id, event.clone()) {
                     Ok(_) => {
                         // TODO

@@ -48,8 +48,8 @@ The optional number `id` is returned with the response.
 
 `data` is optional and can be any JSON value, it is available as `_event.data`. Strings are never evaluated.
 
-A cancelled session leaves all active states, including their `onexit`, and cancels the sessions it has invoked. Events
-that are already in its queue are handled before, except if the session is paused. If the session was invoked itself, its parent gets no event.
+A cancelled session finishes its current transition, leaves all active states, including their `onexit`, and cancels the
+sessions it has invoked. Events that are still in its queue are not handled. If the session was invoked itself, its parent gets no event.
 
 `ok` only means that the session has got the event. The traces show what happens with it.
 

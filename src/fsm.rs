@@ -13,7 +13,7 @@ use std::ops::DerefMut;
 use std::slice::Iter;
 use std::str::FromStr;
 use std::string::ToString;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -45,7 +45,8 @@ use crate::event_io_processor::scxml_event_io_processor::{
 use crate::event_io_processor::EventIOProcessor;
 use crate::executable_content::ExecutableContent;
 use crate::fsm::BindingType::{Early, Late};
-use crate::fsm_executor::FsmExecutor;
+use crate::fsm_executor::{ExecutorStateArc, FsmExecutor, RunId};
+use crate::source_file::SourceFile;
 #[cfg(feature = "Trace")]
 use crate::tracer::create_tracer;
 #[cfg(feature = "Trace")]
@@ -146,7 +147,7 @@ pub fn start_fsm_with_data(
 pub fn start_fsm_with_data_and_finish_mode(
     mut sm: Box<Fsm>,
     actions: ActionWrapper,
-    executor: Box<FsmExecutor>,
+    mut executor: Box<FsmExecutor>,
     data: &[ParamPair],
     finish_mode: FinishMode,
     #[cfg(feature = "Trace")] trace: TraceMode,
@@ -154,6 +155,8 @@ pub fn start_fsm_with_data_and_finish_mode(
     #![allow(non_snake_case)]
     let externalQueue: BlockingQueue<Box<Event>> = BlockingQueue::new();
     let sender = externalQueue.sender.clone();
+
+    executor.source_file = sm.source_file.clone();
 
     let data_copy = data.to_vec();
     let session_id: SessionId = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -178,9 +181,13 @@ pub fn start_fsm_with_data_and_finish_mode(
         }
     }
 
+    session.run_id = executor.run_id();
     let (options, error_limit) = {
         let mut execute_state = executor.state.lock().unwrap();
 
+        if executor.run.as_ref().is_some_and(|run| run.is_stopped()) {
+            session.cancel();
+        }
         execute_state.sessions.insert(session_id, session.clone());
 
         (
@@ -194,6 +201,7 @@ pub fn start_fsm_with_data_and_finish_mode(
         let mut gc = global_data.lock().unwrap();
         gc.actions = actions;
         gc.error_limit = error_limit;
+        gc.cancel_requested = session.cancel_requested.clone();
         // Never lock a processor while the executor state is locked: Processors need the state to
         // send events, so this would result in a deadlock.
         let processors = executor.state.lock().unwrap().processors.clone();
@@ -205,12 +213,13 @@ pub fn start_fsm_with_data_and_finish_mode(
         }
         #[cfg(feature = "Trace")]
         {
-            let control = SessionControl::new(sender.clone());
+            let control = SessionControl::new(sender.clone(), session.cancel_requested.clone());
             gc.tracer.session_started(session_id, &sm, &control);
             gc.control = Some(control);
         }
     }
 
+    let executor_state = executor.state.clone();
     let thread = thread::Builder::new()
         .name(format!(
             "fsm_{}",
@@ -223,6 +232,13 @@ pub fn start_fsm_with_data_and_finish_mode(
             let _session_end = SessionEndTrace {
                 session_id,
                 global_data: global_data.clone(),
+            };
+            let _removal = match finish_mode {
+                FinishMode::DISPOSE => Some(SessionRemoval {
+                    session_id,
+                    executor_state,
+                }),
+                FinishMode::KEEP => None,
             };
             {
                 let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &options);
@@ -252,13 +268,6 @@ pub fn start_fsm_with_data_and_finish_mode(
                     }
                 }
                 sm.interpret(datamodel.deref_mut());
-                let mut global = get_global!(datamodel);
-                match finish_mode {
-                    FinishMode::DISPOSE => {
-                        global.executor.as_mut().unwrap().remove_session(session_id);
-                    }
-                    FinishMode::KEEP => {}
-                }
             }
             #[cfg(feature = "Debug")]
             debug!("SM finished");
@@ -266,6 +275,18 @@ pub fn start_fsm_with_data_and_finish_mode(
 
     let _ = session.thread.insert(thread.unwrap());
     session
+}
+
+/// Removes the session from the executor if dropped, so also if the session was aborted by a panic.
+struct SessionRemoval {
+    session_id: SessionId,
+    executor_state: ExecutorStateArc,
+}
+
+impl Drop for SessionRemoval {
+    fn drop(&mut self) {
+        self.executor_state.remove_session(self.session_id);
+    }
 }
 
 /// Traces the end of the session if dropped, so also if the session was aborted by a panic.
@@ -1164,6 +1185,9 @@ pub struct GlobalData {
     /// Invoked Sessions. Key: InvokeId.
     pub child_sessions: HashMap<InvokeId, ScxmlSession>,
 
+    /// Set if the session has to end after the current transition.
+    cancel_requested: Arc<AtomicBool>,
+
     /// Invokes that were cancelled by this session. Events from them have to be ignored.
     cancelled_invokes: HashSet<InvokeId>,
 
@@ -1218,6 +1242,7 @@ impl GlobalData {
             error_count: 0,
             externalQueue: BlockingQueue::new(),
             child_sessions: HashMap::new(),
+            cancel_requested: Arc::default(),
             cancelled_invokes: HashSet::new(),
             caller_invoke_id: None,
             parent_session_id: None,
@@ -1325,6 +1350,9 @@ pub struct ScxmlSession {
     pub invoke_doc_id: DocumentId,
     /// State of the invoke or 0.
     pub state_id: Option<StateId>,
+    /// None if the session wasn't started by a server.
+    pub run_id: Option<RunId>,
+    pub(crate) cancel_requested: Arc<AtomicBool>,
 }
 
 impl Debug for ScxmlSession {
@@ -1353,7 +1381,18 @@ impl ScxmlSession {
             ))),
             invoke_doc_id: 0,
             state_id: None,
+            run_id: None,
+            cancel_requested: Arc::default(),
         }
+    }
+
+    /// Cancels the session after the current transition. Events in the queue are not handled.
+    pub fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::Relaxed);
+        // The session possibly waits for an event.
+        let _ = self
+            .sender
+            .send(Box::new(Event::new_simple(EVENT_CANCEL_SESSION)));
     }
 }
 
@@ -1366,11 +1405,15 @@ impl Clone for ScxmlSession {
             global_data: self.global_data.clone(),
             state_id: self.state_id,
             invoke_doc_id: self.invoke_doc_id,
+            run_id: self.run_id,
+            cancel_requested: self.cancel_requested.clone(),
         }
     }
 
     fn clone_from(&mut self, source: &Self) {
         self.session_id = source.session_id;
+        self.run_id = source.run_id;
+        self.cancel_requested = source.cancel_requested.clone();
         self.thread = None;
         self.sender = source.sender.clone();
         self.state_id = source.state_id;
@@ -1391,6 +1434,9 @@ pub struct Fsm {
 
     pub name: String,
     pub file: Option<String>,
+    /// The file the FSM was read from. Relative paths of invoked FSMs start here.\
+    /// None if it was loaded from the web or if the source is unknown.
+    pub source_file: Option<SourceFile>,
 
     /// An FSM can have actual multiple initial-target-states, so this state may be artificial.
     /// Reader has to generate a parent state if needed.
@@ -1477,6 +1523,7 @@ impl Fsm {
             parent_session_id: None,
             name: "FSM".to_string(),
             file: None,
+            source_file: None,
             script: 0,
             version: "1.0".to_string(),
             binding: BindingType::Early,
@@ -1841,6 +1888,20 @@ impl Fsm {
             // Here we handle eventless transitions and transitions
             // triggered by internal events until macrostep is complete
             while get_global!(datamodel).running && !macrostepDone {
+                // Transitions without event are possibly an endless loop.
+                if get_global!(datamodel)
+                    .cancel_requested
+                    .load(Ordering::Relaxed)
+                {
+                    // The event is still in the queue.
+                    #[cfg(feature = "Trace_Event")]
+                    self.trace_event_external_received(
+                        datamodel,
+                        &Event::new_simple(EVENT_CANCEL_SESSION),
+                    );
+                    get_global!(datamodel).running = false;
+                    break;
+                }
                 enabledTransitions = self.selectEventlessTransitions(datamodel);
                 if enabledTransitions.isEmpty() {
                     if get_global!(datamodel).internalQueue.isEmpty() {

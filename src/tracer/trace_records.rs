@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::datamodel::data_to_json;
-use crate::fsm::{Event, Fsm, SessionId, State, Transition, EVENT_CANCEL_SESSION};
+use crate::fsm::{Event, Fsm, SessionId, State, Transition};
 use crate::tracer::fsm_model::FsmModel;
 use crate::tracer::session_control::{EvaluationCallback, SessionControl};
 use crate::tracer::{DefaultTracerFactory, TraceMode, Tracer, TracerFactory};
@@ -410,12 +410,16 @@ impl TraceHistory {
         Ok(())
     }
 
-    /// Cancels a session and all sessions that were invoked by it. Events that are already in the
-    /// queue are handled before, except if the session is paused.\
+    /// Cancels a session and all sessions that were invoked by it. The current transition is finished
+    /// before, events in the queue are not handled.\
     /// If the session was invoked itself, the parent is not informed, as there is no such event in
     /// SCXML.
     pub fn cancel_session(&self, session: SessionId) -> Result<(), String> {
-        self.send_event(session, Event::new_simple(EVENT_CANCEL_SESSION))
+        if Self::control(&self.state.lock().unwrap(), session)?.cancel() {
+            Ok(())
+        } else {
+            Err(format!("Session {} has already ended", session))
+        }
     }
 
     /// Is marked as changed after each new record.

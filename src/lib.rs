@@ -10,10 +10,14 @@ pub mod executable_content;
 pub mod fsm;
 pub mod fsm_executor;
 #[cfg(feature = "xml")]
+pub mod fsm_server;
+#[cfg(feature = "xml")]
 pub mod scxml_reader;
 
 #[cfg(feature = "serializer")]
 pub mod serializer;
+
+pub mod source_file;
 
 pub mod tracer;
 

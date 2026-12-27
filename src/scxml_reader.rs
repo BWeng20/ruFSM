@@ -6,8 +6,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
-use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -39,6 +37,7 @@ use crate::fsm::{
     map_history_type, BindingType, DoneData, ExecutableContentId, Fsm, HistoryType, Invoke,
     Parameter, State, StateId, Transition, TransitionId, TransitionType,
 };
+use crate::source_file::SourceFile;
 
 pub type AttributeMap = HashMap<String, String>;
 pub type XReader<'a> = NsReader<&'a [u8]>;
@@ -269,7 +268,10 @@ struct ReaderState {
     // True if reader in inside an scxml element
     in_scxml: bool,
     id_count: i32,
-    file: PathBuf,
+    /// Relative paths start here. None if the source is unknown.
+    file: Option<SourceFile>,
+    /// True if relative paths can also start at the working directory.
+    search_working_directory: bool,
     content: String,
 
     // The resulting fsm
@@ -297,7 +299,8 @@ impl ReaderState {
                 qualified_tag: "".to_string(),
             },
             fsm: Box::new(Fsm::new()),
-            file: Path::new("Buffer").to_path_buf(),
+            file: None,
+            search_working_directory: false,
             content: "".to_string(),
             include_paths: Vec::new(),
         }
@@ -305,18 +308,17 @@ impl ReaderState {
 
     /// Process a XML file.
     /// For technical reasons (to handle user content) the file is read in a temporary buffer.
-    fn process_file(&mut self, file: &Path) -> Result<&str, String> {
-        self.file.clone_from(&file.to_path_buf());
-        match File::open(self.file.clone()) {
-            Ok(mut f) => {
-                self.content.clear();
-                match f.read_to_string(&mut self.content) {
-                    Ok(_len) => self.process(),
-                    Err(e) => Err(format!("Failed to read {:?}. {}", self.file, e)),
-                }
-            }
-            Err(e) => Err(format!("Failed to open {:?}. {}", self.file, e)),
-        }
+    fn process_file(&mut self, file: SourceFile) -> Result<&str, String> {
+        self.content = file.read()?;
+        self.file = Some(file);
+        self.process()
+    }
+
+    /// Returns the FSM after all content was processed.
+    fn finish(self) -> Box<Fsm> {
+        let mut fsm = self.fsm;
+        fsm.source_file = self.file;
+        fsm
     }
 
     /// Process all events from current content
@@ -707,63 +709,58 @@ impl ReaderState {
         matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
     }
 
-    /// Reads from a URL or a path. Returns the content and, if it's a local file, the resolved path.\
+    /// Reads from a URL or a path. Returns the content and, if it wasn't loaded from the web, the file.\
+    /// TODO: Add global restrictions for the files and web addresses an FSM can use.\
     /// The current file isn't changed, as relative paths start at the file that contains them.
-    fn read_from_url(&self, url_s: &str) -> Result<(String, Option<PathBuf>), String> {
-        if Self::has_drive_letter(url_s) {
-            return self.read_from_path(url_s);
-        }
-        let url_result = Url::parse(url_s);
-        match url_result {
-            Ok(url) => match url.scheme().to_ascii_lowercase().as_str() {
-                "file" => self.read_from_path(url.path()),
-                &_ => {
-                    #[cfg(feature = "Debug_Reader")]
-                    debug!("read from URL {}", url);
-                    let agent: ureq::Agent = ureq::config::Config::builder()
-                        .timeout_connect(Some(Duration::from_secs(30)))
-                        .proxy(None)
-                        .build()
-                        .into();
-                    match agent.get(url.as_str()).call() {
-                        Ok(mut r) if r.status().is_success() => {
-                            match r.body_mut().read_to_string() {
-                                Ok(content) => Ok((content, None)),
-                                Err(err) => Err(format!("Failed to load from {}. {}", url_s, err)),
-                            }
-                        }
-                        Ok(r) => Err(format!(
-                            "Failed to load from {}. Status {}",
-                            url_s,
-                            r.status()
-                        )),
-                        Err(e) => Err(format!("Failed to download {}. {}", url_s, e)),
-                    }
+    fn read_from_url(&self, url_s: &str) -> Result<(String, Option<SourceFile>), String> {
+        match Self::get_web_address(url_s) {
+            Err(path) => self.read_from_path(&path),
+            Ok(url) => {
+                #[cfg(feature = "Debug_Reader")]
+                debug!("read from URL {}", url);
+                let agent: ureq::Agent = ureq::config::Config::builder()
+                    .timeout_connect(Some(Duration::from_secs(30)))
+                    .proxy(None)
+                    .build()
+                    .into();
+                match agent.get(url.as_str()).call() {
+                    Ok(mut r) if r.status().is_success() => match r.body_mut().read_to_string() {
+                        Ok(content) => Ok((content, None)),
+                        Err(err) => Err(format!("Failed to load from {}. {}", url_s, err)),
+                    },
+                    Ok(r) => Err(format!(
+                        "Failed to load from {}. Status {}",
+                        url_s,
+                        r.status()
+                    )),
+                    Err(e) => Err(format!("Failed to download {}. {}", url_s, e)),
                 }
-            },
+            }
+        }
+    }
+
+    /// Returns the path as error if it's not an address in the web.
+    fn get_web_address(url_s: &str) -> Result<Url, String> {
+        if Self::has_drive_letter(url_s) {
+            return Err(url_s.to_string());
+        }
+        match Url::parse(url_s) {
+            Ok(url) if url.scheme() == "file" => Err(url.path().to_string()),
+            Ok(url) => Ok(url),
             Err(_e) => {
                 #[cfg(feature = "Debug_Reader")]
                 debug!(
                     "{} is not a URI ({}). Try loading as relative path...",
                     url_s, _e
                 );
-                self.read_from_path(url_s)
+                Err(url_s.to_string())
             }
         }
     }
 
-    fn read_from_path(&self, path: &str) -> Result<(String, Option<PathBuf>), String> {
-        let file_src = self.get_resolved_path(path)?;
-        match File::open(&file_src) {
-            Ok(mut file) => {
-                let mut buf = String::new();
-                match file.read_to_string(&mut buf) {
-                    Ok(_r) => Ok((buf, Some(file_src))),
-                    Err(e) => Err(e.to_string()),
-                }
-            }
-            Err(e) => Err(format!("Failed to load path {:?}: {}", file_src, e)),
-        }
+    fn read_from_path(&self, path: &str) -> Result<(String, Option<SourceFile>), String> {
+        let file = self.get_resolved_path(path)?;
+        Ok((file.read()?, Some(file)))
     }
 
     /// A new "parallel" element started
@@ -1920,34 +1917,13 @@ impl ReaderState {
     /// Try to resolve the file name relative to the current file or include paths.
     /// Searches the path relative to the current file, then relative to the include paths, both
     /// without leading slashes. At last, it's used as absolute path.
-    fn get_resolved_path(&self, path: &str) -> Result<PathBuf, String> {
-        let src = Path::new(path.trim_start_matches(['\\', '/']));
-
-        let to_current = {
-            let parent = self.file.parent();
-            match parent {
-                Some(parent_path) => {
-                    let pp = parent_path.join(src);
-                    pp.to_owned()
-                }
-                None => src.to_owned(),
-            }
-        };
-        if to_current.exists() {
-            return Ok(to_current);
-        } else {
-            for ip in &self.include_paths {
-                let rp = ip.join(src);
-                if rp.exists() {
-                    return Ok(rp);
-                }
-            }
-        }
-        let absolute = Path::new(path);
-        if absolute.has_root() && absolute.exists() {
-            return Ok(absolute.to_path_buf());
-        }
-        Err(format!("Can not resolve {:?}", path))
+    fn get_resolved_path(&self, path: &str) -> Result<SourceFile, String> {
+        SourceFile::resolve(
+            path,
+            self.file.as_ref(),
+            self.search_working_directory,
+            &self.include_paths,
+        )
     }
 
     /// Handle a XInclude include element.
@@ -1976,8 +1952,9 @@ impl ReaderState {
             Ok(src) => {
                 let org_file = mem::take(&mut self.file);
                 let org_content = mem::take(&mut self.content);
-                if let Err(e) = self.process_file(&src) {
-                    return Err(format!("Failed to read {:?}. {}", src, e));
+                let name = src.to_string();
+                if let Err(e) = self.process_file(src) {
+                    return Err(format!("Failed to read {:?}. {}", name, e));
                 }
                 self.file = org_file;
                 self.content = org_content;
@@ -2078,68 +2055,110 @@ fn decode_text(raw: &str) -> Option<String> {
 
 /// Read and parse the FSM from an XML file
 pub fn parse_from_xml_file(file: &Path, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
+    parse_from_source_file(SourceFile::Local(file.to_path_buf()), include_paths)
+}
+
+/// Read and parse the FSM from an XML file, that is possibly part of a package.
+pub fn parse_from_source_file(
+    file: SourceFile,
+    include_paths: &[PathBuf],
+) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
-    let r = rs.process_file(file);
-    match r {
-        Ok(_m) => Ok(rs.fsm),
-        Err(e) => Err(e),
-    }
+    rs.process_file(file)?;
+    Ok(rs.finish())
 }
 
 /// Read and parse the FSM from a URL
 pub fn parse_from_url(uri: String, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
+    parse_from_url_in_file(&uri, None, include_paths)
+}
+
+/// Read and parse the FSM from a URL. Relative paths start at the file that contains the URL.
+fn parse_from_url_in_file(
+    uri: &str,
+    containing_file: Option<&SourceFile>,
+    include_paths: &[PathBuf],
+) -> Result<Box<Fsm>, String> {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
-    match rs.read_from_url(&uri) {
-        Ok((source, file)) => {
-            rs.content = source;
-            if let Some(file) = file {
-                rs.file = file;
-            }
-            let r = rs.process();
-            match r {
-                Ok(_m) => {
-                    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                    info!(
-                        "'{}' (XML) loaded in {}ms",
-                        rs.fsm.name,
-                        end.as_millis() - start.as_millis()
-                    );
-                    Ok(rs.fsm)
-                }
-                Err(e) => Err(e),
-            }
-        }
-        Err(err) => Err(err),
+    rs.file = containing_file.cloned();
+    rs.search_working_directory = true;
+    let (source, file) = rs.read_from_url(uri)?;
+    rs.search_working_directory = false;
+    rs.content = source;
+    rs.file = file;
+    rs.process()?;
+    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    info!(
+        "'{}' (XML) loaded in {}ms",
+        rs.fsm.name,
+        end.as_millis() - start.as_millis()
+    );
+    Ok(rs.finish())
+}
+
+/// Read and parse the FSM of a new session.\
+/// containing_file - The file of the FSM that starts the session.
+pub(crate) fn parse_for_session(
+    uri: &str,
+    containing_file: Option<&SourceFile>,
+    include_paths: &[PathBuf],
+) -> Result<Box<Fsm>, String> {
+    if is_direct_path(uri, containing_file) {
+        parse_from_xml_file(Path::new(uri), include_paths)
+    } else {
+        parse_from_url_in_file(uri, containing_file, include_paths)
+    }
+}
+
+fn is_direct_path(uri: &str, containing_file: Option<&SourceFile>) -> bool {
+    let path = Path::new(uri);
+    (containing_file.is_none() || path.has_root()) && path.exists()
+}
+
+/// Finds the file of an invoked FSM. Returns None if it has to be loaded from the web.
+pub(crate) fn find_file(
+    uri: &str,
+    containing_file: Option<&SourceFile>,
+    include_paths: &[PathBuf],
+) -> Result<Option<SourceFile>, String> {
+    if is_direct_path(uri, containing_file) {
+        return Ok(Some(SourceFile::Local(PathBuf::from(uri))));
+    }
+    match ReaderState::get_web_address(uri) {
+        Ok(_) => Ok(None),
+        Err(path) => SourceFile::resolve(&path, containing_file, true, include_paths).map(Some),
     }
 }
 
 /// Reads the FSM from an XML String
 pub fn parse_from_xml(xml: String) -> Result<Box<Fsm>, String> {
-    let mut rs = ReaderState::new();
-    rs.content = xml;
-    let r = rs.process();
-    match r {
-        Ok(_m) => Ok(rs.fsm),
-        Err(e) => Err(e),
-    }
+    parse_from_xml_with_includes(xml, &[])
 }
 
-/// Reads the FSM from a XML String
+/// Reads the FSM from an XML String
 pub fn parse_from_xml_with_includes(
     xml: String,
     include_paths: &[PathBuf],
 ) -> Result<Box<Fsm>, String> {
+    parse_content(xml, None, include_paths)
+}
+
+/// Reads the FSM from an XML String that is part of some file.
+pub(crate) fn parse_content(
+    xml: String,
+    containing_file: Option<&SourceFile>,
+    include_paths: &[PathBuf],
+) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
+    rs.file = containing_file.cloned();
+    rs.search_working_directory = true;
     rs.content = xml;
-    let r = rs.process();
-    match r {
-        Ok(_m) => Ok(rs.fsm),
-        Err(e) => Err(e),
-    }
+    rs.process()?;
+    Ok(rs.finish())
 }
 
 #[cfg(test)]

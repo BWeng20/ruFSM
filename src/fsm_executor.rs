@@ -10,11 +10,12 @@ use std::fs::File;
 use std::io::BufReader;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 use std::net::{IpAddr, Ipv4Addr};
-#[cfg(feature = "xml")]
-use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SendError, Sender};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
+#[cfg(feature = "xml")]
+use std::time::Duration;
 
 use crate::actions::ActionWrapper;
 #[cfg(feature = "Debug")]
@@ -40,6 +41,7 @@ use crate::scxml_reader::include_path_from_arguments;
 use crate::serializer::default_protocol_reader::DefaultProtocolReader;
 #[cfg(feature = "serializer")]
 use crate::serializer::fsm_reader::FsmReader;
+use crate::source_file::SourceFile;
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
 
@@ -70,12 +72,39 @@ impl Default for ExecutorState {
 #[derive(Clone)]
 pub struct ExecutorStateArc {
     pub arc: Arc<Mutex<ExecutorState>>,
+    /// Is notified after a session was removed.
+    session_removed: Arc<Condvar>,
+}
+
+pub type RunId = u32;
+
+/// A session that was started by a server, with all sessions that are invoked by it.
+#[derive(Debug)]
+pub(crate) struct Run {
+    pub id: RunId,
+    /// Only modified while the executor state is locked.
+    stopped: AtomicBool,
+}
+
+impl Run {
+    #[cfg(feature = "xml")]
+    pub fn new(id: RunId) -> Run {
+        Run {
+            id,
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
 }
 
 impl ExecutorStateArc {
     fn new() -> ExecutorStateArc {
         ExecutorStateArc {
             arc: Arc::new(Mutex::new(ExecutorState::new())),
+            session_removed: Arc::default(),
         }
     }
 
@@ -92,6 +121,14 @@ impl ExecutorStateArc {
 
     pub fn lock(&self) -> LockResult<MutexGuard<'_, ExecutorState>> {
         self.arc.lock()
+    }
+
+    /// Has to be called after the end of a session.
+    pub(crate) fn remove_session(&self, session_id: SessionId) {
+        // This is also called after a panic.
+        let mut state = self.arc.lock().unwrap_or_else(|e| e.into_inner());
+        state.sessions.remove(&session_id);
+        self.session_removed.notify_all();
     }
 }
 
@@ -124,6 +161,11 @@ impl ExecutorState {
 pub struct FsmExecutor {
     pub state: ExecutorStateArc,
     pub include_paths: Vec<PathBuf>,
+    /// The file of the FSM that uses this executor. Relative paths of invoked FSMs start here.\
+    /// None if no FSM uses it or if the file is unknown.
+    pub(crate) source_file: Option<SourceFile>,
+    /// Invoked FSMs are part of the same run.
+    pub(crate) run: Option<Arc<Run>>,
 }
 
 impl FsmExecutor {
@@ -140,6 +182,8 @@ impl FsmExecutor {
         FsmExecutor {
             state: ExecutorStateArc::new(),
             include_paths: Vec::new(),
+            source_file: None,
+            run: None,
         }
     }
 
@@ -314,11 +358,11 @@ impl FsmExecutor {
         if extension.eq_ignore_ascii_case("scxml") || extension.eq_ignore_ascii_case("xml") {
             #[cfg(feature = "Debug")]
             debug!("Loading FSM from XML {}", uri);
-            if Path::new(uri).exists() {
-                sm = scxml_reader::parse_from_xml_file(Path::new(uri), &self.include_paths);
-            } else {
-                sm = scxml_reader::parse_from_url(uri.to_string(), &self.include_paths);
-            }
+            sm = scxml_reader::parse_for_session(
+                uri,
+                self.source_file.as_ref(),
+                &self.include_paths,
+            );
         }
 
         #[cfg(feature = "serializer")]
@@ -326,14 +370,7 @@ impl FsmExecutor {
             #[cfg(feature = "Debug")]
             debug!("Loading FSM from binary {}", uri);
             // @TODO: will not work for urls.
-            sm = match File::open(uri) {
-                Ok(f) => {
-                    let protocol = DefaultProtocolReader::new(BufReader::new(f));
-                    let mut reader = FsmReader::new(Box::new(protocol));
-                    reader.read()
-                }
-                Err(err) => Err(err.to_string()),
-            }
+            sm = self.read_binary(uri);
         }
 
         if let Ok(ref mut fsm) = &mut sm {
@@ -362,6 +399,25 @@ impl FsmExecutor {
         }
     }
 
+    #[cfg(feature = "serializer")]
+    fn read_binary(&self, path: &str) -> Result<Box<Fsm>, String> {
+        let file = if self.source_file.is_none() {
+            PathBuf::from(path)
+        } else {
+            match SourceFile::resolve(path, self.source_file.as_ref(), true, &self.include_paths)? {
+                SourceFile::Local(file) => file,
+                SourceFile::Package(_, name) => {
+                    return Err(format!("'{}': Packages can't contain binary FSMs", name))
+                }
+            }
+        };
+        let f = File::open(&file).map_err(|err| err.to_string())?;
+        let protocol = DefaultProtocolReader::new(BufReader::new(f));
+        let mut fsm = FsmReader::new(Box::new(protocol)).read()?;
+        fsm.source_file = Some(SourceFile::Local(file));
+        Ok(fsm)
+    }
+
     /// Loads and starts the specified FSM with some data set.\
     /// Normally used if a child-FSM is started from a parent FSM, in this case via inline content.
     #[allow(clippy::too_many_arguments)]
@@ -381,7 +437,11 @@ impl FsmExecutor {
 
         // Use reader to parse the XML:
         #[cfg(feature = "xml")]
-        let sm = scxml_reader::parse_from_xml_with_includes(xml.to_string(), &self.include_paths);
+        let sm = scxml_reader::parse_content(
+            xml.to_string(),
+            self.source_file.as_ref(),
+            &self.include_paths,
+        );
         #[cfg(not(feature = "xml"))]
         let sm: Result<Box<Fsm>, String> =
             Err("XML is not supported, check the feature \"xml\"".to_string());
@@ -407,7 +467,61 @@ impl FsmExecutor {
 
     /// Called by FSM after session ends and FinishMode::DISPOSE.
     pub fn remove_session(&self, session_id: SessionId) {
-        self.state.lock().unwrap().sessions.remove(&session_id);
+        self.state.remove_session(session_id);
+    }
+
+    pub(crate) fn run_id(&self) -> Option<RunId> {
+        self.run.as_ref().map(|run| run.id)
+    }
+
+    /// Sessions can only send events to sessions of the same run.
+    pub(crate) fn is_accessible(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session_id)
+            .is_none_or(|session| session.run_id == self.run_id())
+    }
+
+    /// Cancels all sessions of the run, also if they are started later.\
+    /// Returns false if the run is already stopped or ended.
+    #[cfg(feature = "xml")]
+    pub(crate) fn stop_run(&self, run: &Run) -> bool {
+        let state = self.state.lock().unwrap();
+        let mut sessions = state
+            .sessions
+            .values()
+            .filter(|session| session.run_id == Some(run.id))
+            .peekable();
+        if sessions.peek().is_none() || run.stopped.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        sessions.for_each(|session| session.cancel());
+        true
+    }
+
+    /// Returns true if some session of the run is not ended.
+    #[cfg(feature = "xml")]
+    pub(crate) fn is_active(&self, run: RunId) -> bool {
+        Self::has_session(&self.state.lock().unwrap(), run)
+    }
+
+    #[cfg(feature = "xml")]
+    fn has_session(state: &ExecutorState, run: RunId) -> bool {
+        state.sessions.values().any(|s| s.run_id == Some(run))
+    }
+
+    /// Returns false if the timeout is exceeded.
+    #[cfg(feature = "xml")]
+    pub(crate) fn wait_for_end(&self, run: RunId, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (_state, result) = self
+            .state
+            .session_removed
+            .wait_timeout_while(state, timeout, |state| Self::has_session(state, run))
+            .unwrap();
+        !result.timed_out()
     }
 
     /// Gets a clone of the event-sender of the session.

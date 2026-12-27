@@ -159,6 +159,7 @@ For the detailed test process see [Test Readme](tests/w3c/README.md) and for the
 ## To-Dos:
 
 + Extend the Trace-Server to control the runtime from IDEs.
++ Add global restrictions for the files and web addresses an FSM can use. Currently each FSM, also an uploaded one, can load and start everything the process has access to.
 + Design and implement some meaning full I/O-processor as the "basic-html" is not usable for production.
   + MQTT?
   + REST-API?

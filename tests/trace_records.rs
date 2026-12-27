@@ -243,3 +243,35 @@ fn sequence_is_ascending_without_gaps() {
     assert_eq!(sequences.len() as u64, records.last().unwrap().sequence);
     assert!(records.windows(2).all(|r| r[0].sequence < r[1].sequence));
 }
+
+/// The loop has no events, so the session never looks into its queue.
+#[test]
+fn cancel_of_endless_loop_is_traced() {
+    struct Wait;
+    impl Action for Wait {
+        fn execute(&self, _: &[Data], _: &GlobalData) -> Result<Data, String> {
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(Data::Null())
+        }
+        fn get_copy(&self) -> Box<dyn Action> {
+            Box::new(Wait)
+        }
+    }
+    let mut actions = ActionWrapper::new();
+    actions.add_action("wait", Box::new(Wait));
+    let session = start(
+        "><state id='a'><transition target='b'><script>wait()</script></transition></state>\
+         <state id='b'><transition target='a'/></state>",
+        actions,
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    session.cancel();
+    let cancelled = records_until_end(session.session_id)
+        .iter()
+        .filter(|r| match &r.content {
+            TraceContent::ExternalEventReceived { event } => event.name == EVENT_CANCEL_SESSION,
+            _ => false,
+        })
+        .count();
+    assert_eq!(cancelled, 1);
+}

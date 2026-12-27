@@ -2,11 +2,12 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::datamodel::DataArc;
-use crate::fsm::{Event, EVENT_WAKE_UP};
+use crate::fsm::{Event, EVENT_CANCEL_SESSION, EVENT_WAKE_UP};
 
 /// Gets the result of an evaluation. Called by the thread of the session.
 pub type EvaluationCallback = Box<dyn FnOnce(Result<DataArc, String>) + Send>;
@@ -48,6 +49,7 @@ struct ControlState {
 #[derive(Clone)]
 pub struct SessionControl {
     sender: Sender<Box<Event>>,
+    cancel_requested: Arc<AtomicBool>,
     state: Arc<Mutex<ControlState>>,
 }
 
@@ -58,10 +60,15 @@ impl Debug for SessionControl {
 }
 
 impl SessionControl {
-    /// sender - The external event queue of the session.
-    pub fn new(sender: Sender<Box<Event>>) -> SessionControl {
+    /// sender - The external event queue of the session.\
+    /// cancel_requested - Checked by the session after each transition.
+    pub(crate) fn new(
+        sender: Sender<Box<Event>>,
+        cancel_requested: Arc<AtomicBool>,
+    ) -> SessionControl {
         SessionControl {
             sender,
+            cancel_requested,
             state: Arc::default(),
         }
     }
@@ -73,6 +80,13 @@ impl SessionControl {
     /// Returns false if the session has ended.
     pub fn send_event(&self, event: Event) -> bool {
         self.sender.send(Box::new(event)).is_ok()
+    }
+
+    /// Cancels the session after the current transition. Events in the queue are not handled.\
+    /// Returns false if the session has ended.
+    pub fn cancel(&self) -> bool {
+        self.cancel_requested.store(true, Ordering::Relaxed);
+        self.send_event(Event::new_simple(EVENT_CANCEL_SESSION))
     }
 
     /// The session possibly waits for an event, so it has to check its state again.
@@ -174,7 +188,7 @@ mod tests {
     #[test]
     fn steps_are_only_valid_for_the_current_pause() {
         let (sender, _receiver) = channel();
-        let control = SessionControl::new(sender);
+        let control = SessionControl::new(sender, Arc::default());
         assert!(control.permit_event());
         assert!(!control.step());
         assert!(control.pause(1));
@@ -193,7 +207,7 @@ mod tests {
     #[test]
     fn session_is_paused_until_all_owners_released_it() {
         let (sender, _receiver) = channel();
-        let control = SessionControl::new(sender);
+        let control = SessionControl::new(sender, Arc::default());
         control.pause(1);
         control.pause(2);
         assert!(!control.release(3) && !control.release(1) && !control.permit_event());
@@ -204,7 +218,7 @@ mod tests {
     #[test]
     fn each_evaluation_gets_a_result() {
         let (sender, _receiver) = channel();
-        let control = SessionControl::new(sender);
+        let control = SessionControl::new(sender, Arc::default());
         let (results, received) = channel();
         for expression in ["a", "b"] {
             let results = results.clone();
