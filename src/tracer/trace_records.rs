@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::datamodel::data_to_json;
-use crate::fsm::{Event, Fsm, SessionId, State, Transition};
+use crate::fsm::{Event, Fsm, SessionId, State, Transition, EVENT_CANCEL_SESSION};
 use crate::tracer::fsm_model::FsmModel;
+use crate::tracer::session_control::{EvaluationCallback, SessionControl};
 use crate::tracer::{DefaultTracerFactory, TraceMode, Tracer, TracerFactory};
 
 /// A single trace of a session.
@@ -51,6 +52,9 @@ pub enum TraceContent {
         /// True if the session was aborted by a panic.
         failed: bool,
     },
+    /// The session handles no more events, but finishes the current one.
+    SessionPaused,
+    SessionResumed,
     StateEntered {
         state: String,
     },
@@ -132,6 +136,7 @@ const MAX_ENDED_SESSIONS: usize = 100;
 #[serde(rename_all = "camelCase")]
 pub enum SessionPhase {
     Running,
+    Paused,
     Ended,
     /// Aborted by a panic.
     Failed,
@@ -159,6 +164,8 @@ pub struct SessionStatus {
 struct SessionEntry {
     status: SessionStatus,
     model: Arc<FsmModel>,
+    /// None if the session has ended.
+    control: Option<SessionControl>,
 }
 
 #[derive(Debug, Default)]
@@ -170,14 +177,22 @@ struct HistoryState {
 }
 
 impl HistoryState {
-    fn update_session(&mut self, session: SessionId, content: &TraceContent) {
-        let Some(SessionEntry { status, .. }) = self.sessions.get_mut(&session) else {
-            return;
-        };
+    /// Returns the control if the session has ended.
+    fn update_session(
+        &mut self,
+        session: SessionId,
+        content: &TraceContent,
+    ) -> Option<SessionControl> {
+        let SessionEntry {
+            status, control, ..
+        } = self.sessions.get_mut(&session)?;
         match content {
             TraceContent::StateEntered { state } => status.active_states.push(state.clone()),
             TraceContent::StateExited { state } => status.active_states.retain(|s| s != state),
+            TraceContent::SessionPaused => status.phase = SessionPhase::Paused,
+            TraceContent::SessionResumed => status.phase = SessionPhase::Running,
             TraceContent::SessionEnded { failed } => {
+                let control = control.take();
                 status.phase = if *failed {
                     SessionPhase::Failed
                 } else {
@@ -189,9 +204,11 @@ impl HistoryState {
                         self.sessions.remove(&oldest);
                     }
                 }
+                return control;
             }
             _ => {}
         }
+        None
     }
 }
 
@@ -218,8 +235,9 @@ impl TraceHistory {
         }
     }
 
-    /// Adds the start of a session.
-    pub fn add_session(&self, session: SessionId, fsm: &Fsm) {
+    /// Adds the start of a session.\
+    /// control - Used to control the session until it ends.
+    pub fn add_session(&self, session: SessionId, fsm: &Fsm, control: &SessionControl) {
         let status = SessionStatus {
             session,
             name: fsm.name.clone(),
@@ -238,9 +256,12 @@ impl TraceHistory {
         };
         let model = Arc::new(FsmModel::new(fsm));
         let mut state = self.state.lock().unwrap();
-        state
-            .sessions
-            .insert(session, SessionEntry { status, model });
+        let entry = SessionEntry {
+            status,
+            model,
+            control: Some(control.clone()),
+        };
+        state.sessions.insert(session, entry);
         self.add_record(state, session, content);
     }
 
@@ -254,7 +275,7 @@ impl TraceHistory {
         session: SessionId,
         content: TraceContent,
     ) {
-        state.update_session(session, &content);
+        let ended = state.update_session(session, &content);
         state.last_sequence += 1;
         let record = TraceRecord {
             sequence: state.last_sequence,
@@ -267,6 +288,14 @@ impl TraceHistory {
         }
         state.records.push_back(Arc::new(record));
         drop(state);
+        self.notify();
+        if let Some(control) = ended {
+            control.close();
+        }
+    }
+
+    /// Informs all readers.
+    pub(crate) fn notify(&self) {
         self.changed.notify_all();
         #[cfg(feature = "TraceServer")]
         self.changes.send_replace(());
@@ -300,6 +329,93 @@ impl TraceHistory {
     pub fn model(&self, session: SessionId) -> Option<Arc<FsmModel>> {
         let state = self.state.lock().unwrap();
         state.sessions.get(&session).map(|s| s.model.clone())
+    }
+
+    /// Gets the control of a session that has not ended yet.
+    fn control(state: &HistoryState, session: SessionId) -> Result<SessionControl, String> {
+        match state.sessions.get(&session) {
+            None => Err(format!("Unknown session {}", session)),
+            Some(entry) => entry
+                .control
+                .clone()
+                .ok_or_else(|| format!("Session {} has already ended", session)),
+        }
+    }
+
+    /// Adds an event to the external event queue of a session.
+    pub fn send_event(&self, session: SessionId, event: Event) -> Result<(), String> {
+        if Self::control(&self.state.lock().unwrap(), session)?.send_event(event) {
+            Ok(())
+        } else {
+            Err(format!("Session {} has already ended", session))
+        }
+    }
+
+    /// Pauses a session, see [SessionControl].\
+    /// owner - Any number, see [release_sessions](TraceHistory::release_sessions).
+    pub fn pause_session(&self, session: SessionId, owner: u64) -> Result<(), String> {
+        let state = self.state.lock().unwrap();
+        if Self::control(&state, session)?.pause(owner) {
+            self.add_record(state, session, TraceContent::SessionPaused);
+        }
+        Ok(())
+    }
+
+    /// Continues a paused session, independent of who has paused it.
+    pub fn resume_session(&self, session: SessionId) -> Result<(), String> {
+        let state = self.state.lock().unwrap();
+        // The session can't trace anything before the state is unlocked.
+        if Self::control(&state, session)?.resume() {
+            self.add_record(state, session, TraceContent::SessionResumed);
+        }
+        Ok(())
+    }
+
+    /// Lets a paused session handle one event with all transitions that follow from it. If there is
+    /// none, the session is paused again after the next one.
+    pub fn step_session(&self, session: SessionId) -> Result<(), String> {
+        if Self::control(&self.state.lock().unwrap(), session)?.step() {
+            Ok(())
+        } else {
+            Err(format!("Session {} is not paused", session))
+        }
+    }
+
+    /// Continues all sessions that are paused by this owner only.
+    pub fn release_sessions(&self, owner: u64) {
+        let sessions: Vec<SessionId> = {
+            let state = self.state.lock().unwrap();
+            state.sessions.keys().copied().collect()
+        };
+        for session in sessions {
+            let state = self.state.lock().unwrap();
+            if Self::control(&state, session).is_ok_and(|control| control.release(owner)) {
+                self.add_record(state, session, TraceContent::SessionResumed);
+            }
+        }
+    }
+
+    /// Evaluates an expression in the datamodel of the session. It can also change data.\
+    /// This is done between two events, also if the session is paused. The callback is called by the
+    /// thread of the session.
+    pub fn evaluate(
+        &self,
+        session: SessionId,
+        expression: String,
+        callback: EvaluationCallback,
+    ) -> Result<(), String> {
+        // The session can't end as long as the state is locked, so the callback is always called.
+        let state = self.state.lock().unwrap();
+        Self::control(&state, session)?.evaluate(expression, callback);
+        Ok(())
+    }
+
+    /// Cancels a session and all sessions that were invoked by it. Events that are already in the
+    /// queue are handled before, except if the session is paused.\
+    /// If the session was invoked itself, the parent is not informed, as there is no such event in
+    /// SCXML.
+    pub fn cancel_session(&self, session: SessionId) -> Result<(), String> {
+        self.send_event(session, Event::new_simple(EVENT_CANCEL_SESSION))
     }
 
     /// Is marked as changed after each new record.
@@ -369,9 +485,9 @@ impl Tracer for RecordTracer {
         self.inner.exit_method(session_id, what, arguments);
     }
 
-    fn session_started(&self, session_id: SessionId, fsm: &Fsm) {
-        self.history.add_session(session_id, fsm);
-        self.inner.session_started(session_id, fsm);
+    fn session_started(&self, session_id: SessionId, fsm: &Fsm, control: &SessionControl) {
+        self.history.add_session(session_id, fsm, control);
+        self.inner.session_started(session_id, fsm, control);
     }
 
     fn session_ended(&self, session_id: SessionId, failed: bool) {

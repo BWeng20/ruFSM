@@ -80,6 +80,8 @@ fn describe(records: &[Arc<TraceRecord>]) -> Vec<String> {
         .map(|r| match &r.content {
             TraceContent::SessionStarted { name, .. } => format!("start {}", name),
             TraceContent::SessionEnded { failed } => format!("end {}", failed),
+            TraceContent::SessionPaused => "pause".to_string(),
+            TraceContent::SessionResumed => "resume".to_string(),
             TraceContent::StateEntered { state } => format!("+{}", state),
             TraceContent::StateExited { state } => format!("-{}", state),
             TraceContent::TransitionTaken {

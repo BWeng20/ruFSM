@@ -58,7 +58,7 @@ This results in a minimal release binary size of approximately **1.4 MiB**.
 | Trace_State  | Enables tracing of state changes in the FSM.        |                | [^2]                                |
 | Trace_Event  | Enables tracing of events in the FSM.               |                | [^2]                                |
 | Trace_Records | Adds structured traces for programs, see [Tracer](#tracer). Includes `Trace_State` and `Trace_Event`. | serde, serde_json | |
-| TraceServer  | Adds a WebSocket server to monitor the sessions, see [Tracer](#tracer). Includes `Trace_Records`. | tokio-tungstenite | |
+| TraceServer  | Adds a WebSocket server to monitor and control the sessions, see [Tracer](#tracer). Includes `Trace_Records`. | tokio-tungstenite | |
 | Debug_Reader | Enables extensive debug output for the SCXML reader.|                | _don't use it!_                     |
 | Debug        | Enables additional internal debug output.           |                | _don't use it!_                     |
 
@@ -82,7 +82,8 @@ The Tracer module can be used to monitor the FSM.<br/>
 The default-tracer simply prints the traced actions.
 
 With the feature `TraceServer`, the `fsm` tool supports the option `-trace:port <number>`. It starts a WebSocket server that sends
-the sessions, their states and all traces to local clients, see [Trace Protocol](doc/TraceProtocol.md).
+the sessions, their states and all traces to local clients. The clients can also send events to the sessions, pause them,
+execute them step by step, evaluate expressions and cancel them, see [Trace Protocol](doc/TraceProtocol.md).
 
 The Tracer has different flags to control what is traced, see Enum [TraceMode](src/tracer/mod.rs) for details.
 

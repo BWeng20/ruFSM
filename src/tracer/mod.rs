@@ -2,6 +2,8 @@
 
 #[cfg(feature = "Trace_Records")]
 pub mod fsm_model;
+#[cfg(feature = "Trace")]
+pub mod session_control;
 #[cfg(feature = "Trace_Records")]
 pub mod trace_connection;
 #[cfg(feature = "Trace_Records")]
@@ -22,6 +24,8 @@ use crate::common::info;
 use crate::common::ArgOption;
 use crate::fsm;
 use crate::fsm::{Event, Fsm, OrderedSet, SessionId, State, Transition};
+#[cfg(feature = "Trace")]
+use crate::tracer::session_control::SessionControl;
 
 /// Trace mode for FSM Tracer.
 #[derive(Debug, Clone, PartialEq, Copy, Hash, Eq)]
@@ -126,8 +130,10 @@ pub trait Tracer: Send + Debug {
         }
     }
 
-    /// Called before the session is started.
-    fn session_started(&self, session_id: SessionId, fsm: &Fsm) {
+    /// Called before the session is started.\
+    /// control - Can be used to control the session.
+    #[cfg(feature = "Trace")]
+    fn session_started(&self, session_id: SessionId, fsm: &Fsm, control: &SessionControl) {
         #[cfg(feature = "Trace_State")]
         if self.is_trace(TraceMode::STATES) {
             self.trace(

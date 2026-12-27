@@ -1035,7 +1035,11 @@ pub fn str_to_source(str: &str) -> Data {
 /// Tries to convert the numeric data to an integer value.
 /// Converts a JSON value.\
 /// max_integer - Integers with a larger absolute value are converted to a double.
-#[cfg(any(feature = "ECMAScriptModel", feature = "RfsmExpressionModel"))]
+#[cfg(any(
+    feature = "ECMAScriptModel",
+    feature = "RfsmExpressionModel",
+    feature = "Trace_Records"
+))]
 pub(crate) fn json_to_data(value: serde_json::Value, max_integer: u64) -> Data {
     match value {
         serde_json::Value::Null => Data::Null(),

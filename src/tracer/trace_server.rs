@@ -219,10 +219,10 @@ where
         TraceConnection::new(context.history.clone(), context.options.token.clone());
     sink.send(Message::text(connection.hello())).await?;
     loop {
-        // Mark the changes as seen before the traces are read, so none can be missed.
+        // Mark the changes as seen before the messages are read, so none can be missed.
         changes.borrow_and_update();
-        if let Some(traces) = connection.next_traces() {
-            sink.send(Message::text(traces)).await?;
+        if let Some(message) = connection.next_message() {
+            sink.send(Message::text(message)).await?;
             // Without waiting, requests would be ignored as long as there are traces.
             match futures_util::FutureExt::now_or_never(requests.next()) {
                 None => continue,
@@ -263,7 +263,9 @@ where
         Some(Err(Error::ConnectionClosed)) => Ok(false),
         Some(Err(err)) => Err(err),
         Some(Ok(Message::Text(text))) => {
-            sink.send(Message::text(connection.handle(&text))).await?;
+            if let Some(response) = connection.handle(&text) {
+                sink.send(Message::text(response)).await?;
+            }
             Ok(true)
         }
         // Ping and close are answered by the library, but only sent with the next flush.

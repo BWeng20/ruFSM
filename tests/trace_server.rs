@@ -5,6 +5,7 @@
     feature = "xml"
 ))]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -168,6 +169,300 @@ async fn session_can_be_monitored() {
     assert_eq!(json!(entered), json!(["p", "p1", "p11", "p2", "end"]));
 }
 
+/// Reads the traces of a single session. A message can contain several traces.
+struct TraceReader {
+    client: Client,
+    session: u32,
+    pending: VecDeque<Value>,
+}
+
+impl TraceReader {
+    /// Skips all traces until one fits.
+    async fn wait_for(&mut self, fits: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            while let Some(record) = self.pending.pop_front() {
+                if record["session"] == self.session && fits(&record) {
+                    return record;
+                }
+            }
+            let message = self.client.receive().await;
+            self.pending
+                .extend(message["records"].as_array().unwrap().iter().cloned());
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_can_be_controlled() {
+    let server = session_server();
+    for datamodel in [
+        "rfsm-expression",
+        #[cfg(feature = "ECMAScriptModel")]
+        "ecmascript",
+    ] {
+        let session = FsmExecutor::new_without_io_processor()
+            .execute_with_data_from_xml(
+                &format!(
+                    "<scxml xmlns='http://www.w3.org/2005/07/scxml' version='1.0' \
+                     datamodel='{}' initial='a'><state id='a'>\
+                     <transition event='go' cond='_event.data.x[1] == 5' target='b'/></state>\
+                     <state id='b'><transition event='text' cond='_event.data == \"1+1\"' \
+                     target='c'/></state><state id='c'/></scxml>",
+                    datamodel
+                ),
+                ActionWrapper::new(),
+                &[],
+                None,
+                &String::new(),
+                FinishMode::DISPOSE,
+                TraceMode::NONE,
+            )
+            .unwrap();
+        let id = session.session_id;
+        let ok = json!({"id": 1, "type": "ok"});
+        // Requests and traces have own connections, so there are no traces between the responses.
+        let mut control = Client::connect(server, None).await.unwrap();
+        let mut client = Client::connect(server, None).await.unwrap();
+        client.request(json!({"request": "subscribe"})).await;
+        let mut traces = TraceReader {
+            client,
+            session: id,
+            pending: VecDeque::new(),
+        };
+
+        for (event, data, state) in [
+            ("go", json!({"x": [null, 5]}), "b"),
+            // Is not evaluated.
+            ("text", json!("1+1"), "c"),
+        ] {
+            let request = json!({"id": 1, "request": "sendEvent", "session": id, "event": event,
+                "data": data});
+            assert_eq!(control.request(request).await, ok);
+            let received = traces.wait_for(|r| r["type"] == "externalEventReceived");
+            assert_eq!(
+                received.await["event"],
+                json!({"name": event, "eventType": "external", "data": data})
+            );
+            traces
+                .wait_for(|r| r["type"] == "stateEntered" && r["state"] == state)
+                .await;
+        }
+
+        let cancel = json!({"id": 1, "request": "cancelSession", "session": id});
+        assert_eq!(control.request(cancel.clone()).await, ok);
+        let ended = traces.wait_for(|r| r["type"] == "sessionEnded").await;
+        assert_eq!(ended["failed"], false);
+        let event = json!({"id": 1, "request": "sendEvent", "session": id, "event": "go"});
+        for request in [cancel, event] {
+            let message = format!("Session {} has already ended", id);
+            assert_eq!(
+                control.request(request).await,
+                json!({"id": 1, "type": "error", "message": message})
+            );
+        }
+    }
+}
+
+const DATAMODELS: &[&str] = &[
+    "rfsm-expression",
+    #[cfg(feature = "ECMAScriptModel")]
+    "ecmascript",
+];
+
+/// A client that has paused a session and another one that reads the traces.
+struct PausedSession {
+    control: Client,
+    traces: TraceReader,
+    id: u32,
+}
+
+impl PausedSession {
+    /// Event "inc" increments "n" and, with an internal event, "m". Event "later" increments only
+    /// "m", by an internal error event that is raised by a timer.
+    async fn start(datamodel: &str) -> PausedSession {
+        let server = session_server();
+        let session = FsmExecutor::new_without_io_processor()
+            .execute_with_data_from_xml(
+                &format!(
+                    "<scxml xmlns='http://www.w3.org/2005/07/scxml' version='1.0' datamodel='{}'>\
+                     <datamodel><data id='n' expr='0'/><data id='m' expr='0'/></datamodel>\
+                     <state id='a'><transition event='inc'><assign location='n' expr='n+1'/>\
+                     <raise event='internal'/></transition>\
+                     <transition event='internal'><assign location='m' expr='m+1'/></transition>\
+                     <transition event='later'>\
+                     <send event='x' target='#_scxml_99999' delay='10ms'/></transition>\
+                     <transition event='error.communication'>\
+                     <assign location='m' expr='m+1'/></transition>\
+                     </state></scxml>",
+                    datamodel
+                ),
+                ActionWrapper::new(),
+                &[],
+                None,
+                &String::new(),
+                FinishMode::DISPOSE,
+                TraceMode::NONE,
+            )
+            .unwrap();
+        let id = session.session_id;
+        let mut client = Client::connect(server, None).await.unwrap();
+        client.request(json!({"request": "subscribe"})).await;
+        let mut result = PausedSession {
+            control: Client::connect(server, None).await.unwrap(),
+            traces: TraceReader {
+                client,
+                session: id,
+                pending: VecDeque::new(),
+            },
+            id,
+        };
+        result.ok("pauseSession").await;
+        result.wait_for("sessionPaused").await;
+        result
+    }
+
+    async fn request(&mut self, request: &str) -> Value {
+        let request = json!({"id": 5, "request": request, "session": self.id});
+        self.control.request(request).await
+    }
+
+    async fn ok(&mut self, request: &str) {
+        assert_eq!(self.request(request).await, json!({"id": 5, "type": "ok"}));
+    }
+
+    async fn send(&mut self, event: &str) {
+        let request = json!({"request": "sendEvent", "session": self.id, "event": event});
+        assert_eq!(self.control.request(request).await["type"], "ok");
+    }
+
+    async fn evaluate(&mut self, expression: &str) -> Value {
+        let request = json!({"id": 6, "request": "evaluate", "session": self.id,
+            "expression": expression});
+        let response = self.control.request(request).await;
+        assert_eq!(response["id"], 6);
+        response
+    }
+
+    async fn assert_values(&mut self, n: i32, m: i32) {
+        let values = self.evaluate("[n, m]").await;
+        assert_eq!(values, json!({"id": 6, "type": "result", "value": [n, m]}));
+    }
+
+    async fn wait_for(&mut self, trace: &str) {
+        self.traces.wait_for(|r| r["type"] == trace).await;
+    }
+
+    async fn phase(&mut self) -> Value {
+        let snapshot = self.control.request(json!({"request": "snapshot"})).await;
+        let mut sessions = snapshot["sessions"].as_array().unwrap().iter();
+        sessions.find(|s| s["session"] == self.id).unwrap()["phase"].clone()
+    }
+}
+
+#[tokio::test]
+async fn paused_session_handles_events_in_steps() {
+    for datamodel in DATAMODELS {
+        let mut session = PausedSession::start(datamodel).await;
+        assert_eq!(session.phase().await, "paused");
+        for _ in 0..4 {
+            session.send("inc").await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.assert_values(0, 0).await;
+        for step in 1..=2 {
+            session.ok("stepSession").await;
+            // The internal event belongs to the step.
+            session.wait_for("internalEventReceived").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            session.assert_values(step, step).await;
+        }
+        session.ok("resumeSession").await;
+        session.wait_for("sessionResumed").await;
+        assert_eq!(session.phase().await, "running");
+        for _ in 0..2 {
+            session.wait_for("internalEventReceived").await;
+        }
+        session.assert_values(4, 4).await;
+        let message = format!("Session {} is not paused", session.id);
+        assert_eq!(
+            session.request("stepSession").await,
+            json!({"id": 5, "type": "error", "message": message})
+        );
+    }
+}
+
+#[tokio::test]
+async fn step_waits_for_the_next_event() {
+    let mut session = PausedSession::start("rfsm-expression").await;
+    session.ok("stepSession").await;
+    session.send("later").await;
+    session.wait_for("externalEventReceived").await;
+    // The delayed error event is not part of the step.
+    session.wait_for("internalEventSent").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.assert_values(0, 0).await;
+    session.ok("stepSession").await;
+    session.wait_for("internalEventReceived").await;
+    session.assert_values(0, 1).await;
+}
+
+#[tokio::test]
+async fn expressions_are_evaluated_without_side_effects_of_errors() {
+    for datamodel in DATAMODELS {
+        let mut session = PausedSession::start(datamodel).await;
+        assert_eq!(session.evaluate("'a' + 'b'").await["value"], "ab");
+        assert_eq!(session.evaluate("In('a')").await["value"], true);
+        for expression in ["1 +", "unknown.x"] {
+            let response = session.evaluate(expression).await;
+            assert_eq!(response["type"], "error", "{}: {}", expression, response);
+        }
+        session.evaluate("n = 7").await;
+        session.assert_values(7, 0).await;
+        session.ok("resumeSession").await;
+        session.assert_values(7, 0).await;
+        session.send("inc").await;
+        // An error event would be the first one.
+        let sent = session
+            .traces
+            .wait_for(|r| r["type"] == "internalEventSent")
+            .await;
+        assert_eq!(sent["event"]["name"], "internal");
+    }
+}
+
+#[tokio::test]
+async fn paused_session_can_be_cancelled() {
+    let mut session = PausedSession::start("rfsm-expression").await;
+    session.ok("cancelSession").await;
+    session.wait_for("sessionEnded").await;
+    assert_eq!(session.phase().await, "ended");
+    for request in ["pauseSession", "resumeSession", "stepSession"] {
+        assert_eq!(session.request(request).await["type"], "error");
+    }
+    assert_eq!(session.evaluate("1").await["type"], "error");
+
+    // Events that are waiting are skipped.
+    let mut session = PausedSession::start("rfsm-expression").await;
+    session.send("inc").await;
+    session.ok("cancelSession").await;
+    let next = session.traces.wait_for(|r| {
+        ["externalEventReceived", "stateExited"].contains(&r["type"].as_str().unwrap())
+    });
+    assert_eq!(next.await["event"]["name"], "error.platform.cancel");
+}
+
+#[tokio::test]
+async fn session_continues_if_the_client_disconnects() {
+    let mut session = PausedSession::start("rfsm-expression").await;
+    session.send("inc").await;
+    let other = Client::connect(session_server(), None).await.unwrap();
+    // The connection of the client that has paused the session is closed.
+    session.control = other;
+    session.wait_for("sessionResumed").await;
+    session.wait_for("internalEventReceived").await;
+    session.assert_values(1, 1).await;
+}
+
 fn history_server(options: TraceServerOptions) -> (Arc<TraceHistory>, TraceServer) {
     let history = Arc::new(TraceHistory::new(1_000));
     let server = TraceServer::start(history.clone(), options).unwrap();
@@ -260,5 +555,10 @@ async fn server_ends_if_dropped() {
     drop(server);
     let end = tokio::time::timeout(Duration::from_secs(20), client.socket.next());
     assert!(!matches!(end.await.unwrap(), Some(Ok(Message::Text(_)))));
-    assert!(TcpStream::connect(address).await.is_err());
+    // The server ends in the background, so the port is possibly closed after the connection.
+    let start = Instant::now();
+    while TcpStream::connect(address).await.is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

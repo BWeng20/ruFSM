@@ -1,11 +1,15 @@
-//! The protocol to monitor sessions, see doc/TraceProtocol.md.\
+//! The protocol to monitor and control sessions, see doc/TraceProtocol.md.\
 //! Doesn't depend on the kind of transport and needs no threads.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::fsm::SessionId;
+use crate::datamodel::{data_to_json, json_to_data, DataArc};
+use crate::fsm::{Event, SessionId};
 use crate::tracer::fsm_model::FsmModel;
 use crate::tracer::trace_records::{SessionStatus, TraceHistory, TraceRecord};
 
@@ -40,6 +44,36 @@ enum RequestContent {
         after: u64,
     },
     Unsubscribe,
+    SendEvent {
+        session: SessionId,
+        event: String,
+        /// The content of "_event.data".
+        #[serde(default)]
+        data: Option<Value>,
+    },
+    CancelSession {
+        session: SessionId,
+    },
+    PauseSession {
+        session: SessionId,
+    },
+    ResumeSession {
+        session: SessionId,
+    },
+    /// Handles one event of a paused session.
+    StepSession {
+        session: SessionId,
+    },
+    Evaluate {
+        session: SessionId,
+        expression: String,
+    },
+}
+
+/// Used to answer requests that are not valid.
+#[derive(Deserialize)]
+struct RequestId {
+    id: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -76,6 +110,10 @@ enum MessageContent<'a> {
         session: SessionId,
         model: &'a FsmModel,
     },
+    /// Result of an evaluation.
+    Result {
+        value: Value,
+    },
     Traces {
         /// True if older traces were removed before they could be sent.
         lost: bool,
@@ -98,6 +136,19 @@ pub struct TraceConnection {
     logged_in: bool,
     /// The last sent trace. None if the client has no subscription.
     position: Option<u64>,
+    /// Unique number, used as owner of paused sessions.
+    client: u64,
+    /// Responses to finished evaluations.
+    results: Arc<Mutex<VecDeque<String>>>,
+}
+
+static CLIENT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+impl Drop for TraceConnection {
+    /// A session must not stay paused if the client is gone.
+    fn drop(&mut self) {
+        self.history.release_sessions(self.client);
+    }
 }
 
 impl TraceConnection {
@@ -108,6 +159,8 @@ impl TraceConnection {
             logged_in: token.is_none(),
             token,
             position: None,
+            client: CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed),
+            results: Arc::default(),
         }
     }
 
@@ -122,20 +175,59 @@ impl TraceConnection {
         .into_json(None)
     }
 
-    /// Handles a request and returns the response.
-    pub fn handle(&mut self, request: &str) -> String {
+    /// Handles a request and returns the response.\
+    /// Returns None if the response is not available yet, see
+    /// [next_message](TraceConnection::next_message).
+    pub fn handle(&mut self, request: &str) -> Option<String> {
         let request: Request = match serde_json::from_str(request) {
             Ok(request) => request,
             Err(err) => {
-                return MessageContent::Error {
-                    message: format!("Illegal request: {}", err),
-                }
-                .into_json(None)
+                let id = serde_json::from_str::<RequestId>(request).map_or(None, |r| r.id);
+                let message = format!("Illegal request: {}", err);
+                return Some(MessageContent::Error { message }.into_json(id));
             }
         };
-        let id = request.id;
+        match request.content {
+            RequestContent::Evaluate {
+                session,
+                expression,
+            } if self.logged_in => self
+                .evaluate(session, expression, request.id)
+                .err()
+                .map(|message| MessageContent::Error { message }.into_json(request.id)),
+            content => Some(self.respond(content, request.id)),
+        }
+    }
+
+    /// The result is added to the [results](TraceConnection::results).
+    fn evaluate(
+        &self,
+        session: SessionId,
+        expression: String,
+        id: Option<u64>,
+    ) -> Result<(), String> {
+        let results = self.results.clone();
+        // The history contains the callback, so it must not be owned by the callback.
+        let history = Arc::downgrade(&self.history);
+        let callback = move |result: Result<DataArc, String>| {
+            let content = match result {
+                Ok(data) => MessageContent::Result {
+                    value: data_to_json(&data.lock().unwrap(), false),
+                },
+                Err(message) => MessageContent::Error { message },
+            };
+            results.lock().unwrap().push_back(content.into_json(id));
+            if let Some(history) = history.upgrade() {
+                history.notify();
+            }
+        };
+        self.history
+            .evaluate(session, expression, Box::new(callback))
+    }
+
+    fn respond(&mut self, content: RequestContent, id: Option<u64>) -> String {
         let error = |message: String| MessageContent::Error { message }.into_json(id);
-        if let RequestContent::Login { token } = &request.content {
+        if let RequestContent::Login { token } = &content {
             self.logged_in = match &self.token {
                 None => true,
                 Some(expected) => is_same_token(expected, token),
@@ -150,8 +242,14 @@ impl TraceConnection {
         if !self.logged_in {
             return error("Login required".to_string());
         }
-        match request.content {
-            RequestContent::Login { .. } => unreachable!("Already handled"),
+        let to_response = |result: Result<(), String>| match result {
+            Ok(()) => MessageContent::Ok.into_json(id),
+            Err(message) => error(message),
+        };
+        match content {
+            RequestContent::Login { .. } | RequestContent::Evaluate { .. } => {
+                unreachable!("Already handled")
+            }
             RequestContent::Snapshot => {
                 let (sequence, sessions) = self.history.snapshot();
                 MessageContent::Snapshot { sequence, sessions }.into_json(id)
@@ -176,11 +274,36 @@ impl TraceConnection {
                 self.position = None;
                 MessageContent::Ok.into_json(id)
             }
+            RequestContent::SendEvent {
+                session,
+                event,
+                data,
+            } => to_response(
+                create_event(&event, data)
+                    .and_then(|event| self.history.send_event(session, event)),
+            ),
+            RequestContent::CancelSession { session } => {
+                to_response(self.history.cancel_session(session))
+            }
+            RequestContent::PauseSession { session } => {
+                to_response(self.history.pause_session(session, self.client))
+            }
+            RequestContent::ResumeSession { session } => {
+                to_response(self.history.resume_session(session))
+            }
+            RequestContent::StepSession { session } => {
+                to_response(self.history.step_session(session))
+            }
         }
     }
 
-    /// Returns the next message with traces. None if there are currently none to send.
-    pub fn next_traces(&mut self) -> Option<String> {
+    /// Returns the next result of an evaluation or the next message with traces. None if there are
+    /// currently none to send.
+    pub fn next_message(&mut self) -> Option<String> {
+        let result = self.results.lock().unwrap().pop_front();
+        if result.is_some() {
+            return result;
+        }
         let position = self.position?;
         let records = self
             .history
@@ -193,6 +316,16 @@ impl TraceConnection {
         };
         Some(content.into_json(None))
     }
+}
+
+fn create_event(name: &str, data: Option<Value>) -> Result<Event, String> {
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(format!("Illegal event name '{}'", name));
+    }
+    let mut event = Event::new_simple(name);
+    // Strings are never evaluated, as the content is no source code.
+    event.content = data.map(|value| json_to_data(value, i64::MAX as u64));
+    Ok(event)
 }
 
 /// The duration doesn't depend on the number of matching characters.
@@ -221,12 +354,12 @@ mod tests {
     }
 
     fn handle(connection: &mut TraceConnection, request: Value) -> Value {
-        serde_json::from_str(&connection.handle(&request.to_string())).unwrap()
+        serde_json::from_str(&connection.handle(&request.to_string()).unwrap()).unwrap()
     }
 
     /// Returns "lost" and the sequence numbers.
     fn next(connection: &mut TraceConnection) -> Option<(bool, Vec<u64>)> {
-        let message: Value = serde_json::from_str(&connection.next_traces()?).unwrap();
+        let message: Value = serde_json::from_str(&connection.next_message()?).unwrap();
         assert_eq!(message["type"], "traces");
         let records = message["records"].as_array().unwrap();
         Some((
@@ -246,6 +379,10 @@ mod tests {
             json!({"id": 1, "request": "snapshot"}),
             json!({"id": 1, "request": "model", "session": 1}),
             json!({"id": 1, "request": "subscribe"}),
+            json!({"id": 1, "request": "sendEvent", "session": 1, "event": "e"}),
+            json!({"id": 1, "request": "cancelSession", "session": 1}),
+            json!({"id": 1, "request": "pauseSession", "session": 1}),
+            json!({"id": 1, "request": "evaluate", "session": 1, "expression": "1"}),
         ] {
             let response = json!({"id": 1, "type": "error", "message": "Login required"});
             assert_eq!(handle(&mut c, request), response);
@@ -254,7 +391,7 @@ mod tests {
             let response = handle(&mut c, json!({"request": "login", "token": token}));
             assert_eq!(response["type"], "error", "{}", token);
         }
-        assert!(c.next_traces().is_none());
+        assert!(c.next_message().is_none());
         let response = handle(&mut c, json!({"request": "login", "token": "secret"}));
         assert_eq!(response, json!({"type": "ok"}));
         let response = handle(&mut c, json!({"request": "snapshot"}));
@@ -295,11 +432,21 @@ mod tests {
     fn illegal_requests_are_reported() {
         let mut c = connection(1, 10, None);
         for request in ["", "{", "[]", "{}", r#"{"request":"unknown"}"#] {
-            assert!(c.handle(request).contains(r#""type":"error""#));
+            assert!(c.handle(request).unwrap().contains(r#""type":"error""#));
         }
         for request in [
             json!({"id": 7, "request": "model", "session": 99}),
             json!({"id": 7, "request": "subscribe", "after": 2}),
+            json!({"id": 7, "request": "sendEvent", "session": 1}),
+            json!({"id": 7, "request": "sendEvent", "session": 1, "event": ""}),
+            json!({"id": 7, "request": "sendEvent", "session": 1, "event": "a b"}),
+            json!({"id": 7, "request": "sendEvent", "session": 99, "event": "e"}),
+            json!({"id": 7, "request": "cancelSession", "session": 99}),
+            json!({"id": 7, "request": "pauseSession", "session": 99}),
+            json!({"id": 7, "request": "resumeSession", "session": 99}),
+            json!({"id": 7, "request": "stepSession", "session": 99}),
+            json!({"id": 7, "request": "evaluate", "session": 99, "expression": "1"}),
+            json!({"id": 7, "request": "unknown"}),
         ] {
             let response = handle(&mut c, request);
             assert_eq!(

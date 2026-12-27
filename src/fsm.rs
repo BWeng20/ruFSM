@@ -49,6 +49,8 @@ use crate::fsm_executor::FsmExecutor;
 #[cfg(feature = "Trace")]
 use crate::tracer::create_tracer;
 #[cfg(feature = "Trace")]
+use crate::tracer::session_control::SessionControl;
+#[cfg(feature = "Trace")]
 use crate::tracer::{TraceMode, Tracer};
 
 /// Gets the global data store from datamodel.
@@ -202,7 +204,11 @@ pub fn start_fsm_with_data_and_finish_mode(
             }
         }
         #[cfg(feature = "Trace")]
-        gc.tracer.session_started(session_id, &sm);
+        {
+            let control = SessionControl::new(sender.clone());
+            gc.tracer.session_started(session_id, &sm, &control);
+            gc.control = Some(control);
+        }
     }
 
     let thread = thread::Builder::new()
@@ -1180,6 +1186,10 @@ pub struct GlobalData {
 
     #[cfg(feature = "Trace")]
     pub tracer: Box<dyn Tracer>,
+
+    /// Used by the tracer to control this session.
+    #[cfg(feature = "Trace")]
+    control: Option<SessionControl>,
 }
 
 impl Default for GlobalData {
@@ -1219,6 +1229,8 @@ impl GlobalData {
             data: DataStore::new(),
             #[cfg(feature = "Trace")]
             tracer: create_tracer(),
+            #[cfg(feature = "Trace")]
+            control: None,
         };
         #[cfg(feature = "Trace")]
         g.tracer.enable_trace(trace);
@@ -1820,6 +1832,9 @@ impl Fsm {
             }
         };
 
+        // Received events that are not handled yet.
+        let mut waitingEvents = VecDeque::new();
+
         while get_global!(datamodel).running {
             let mut enabledTransitions;
             let mut macrostepDone = false;
@@ -1885,44 +1900,18 @@ impl Fsm {
                 //   but here we assume it’s a special event we receive
                 #[cfg(feature = "Trace_Method")]
                 self.trace_enter_method(datamodel, "externalQueue.dequeue", &[]);
-                loop {
-                    let externalEventTmp = externalQueue_receiver.lock().unwrap().recv().unwrap();
-                    if externalEventTmp.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
-                        externalEvent = externalEventTmp;
-                        break;
-                    }
-                    if let Some(invoke_id) = &externalEventTmp.invoke_id {
-                        if caller_invoke_id.ne(invoke_id) {
-                            // W3C says:
-                            //    Once it cancels the invoked session, the Processor MUST ignore any events
-                            //    it receives from that session. In particular it MUST NOT not insert them
-                            //    into the external event queue of the invoking session.
-                            // Other unknown ids are legal: If the sender was invoked by some
-                            // other session, the event contains the id of that invocation.
-                            if !get_global!(datamodel).cancelled_invokes.contains(invoke_id) {
-                                externalEvent = externalEventTmp;
-                                break;
-                            } else {
-                                #[cfg(feature = "Debug")]
-                                debug!(
-                                    "Ignore event {} from invoke {}",
-                                    externalEventTmp.name, invoke_id
-                                );
-                            }
-                        } else {
-                            externalEvent = externalEventTmp;
-                            break;
-                        }
-                    } else {
-                        externalEvent = externalEventTmp;
-                        break;
-                    }
-                }
+                let nextEvent = self.next_external_event(
+                    datamodel,
+                    &externalQueue_receiver,
+                    &mut waitingEvents,
+                    &caller_invoke_id,
+                );
                 #[cfg(feature = "Trace_Method")]
                 self.trace_exit_method(datamodel, "externalQueue.dequeue", &[]);
-                if externalEvent.name.eq(EVENT_WAKE_UP) {
+                match nextEvent {
+                    Some(event) => externalEvent = event,
                     // Check the internal queue again.
-                    continue;
+                    None => continue,
                 }
                 #[cfg(feature = "Trace_Event")]
                 self.trace_event_external_received(datamodel, &externalEvent);
@@ -2001,6 +1990,83 @@ impl Fsm {
         self.exitInterpreter(datamodel);
         #[cfg(feature = "Trace_Method")]
         self.trace_exit_method(datamodel, "mainEventLoop", &[]);
+    }
+
+    /// Waits for the next external event.\
+    /// Returns None if there are new events in the internal queue, they have to be handled before.\
+    /// As long as the session is paused, all events except "cancel" are moved to "waiting".
+    fn next_external_event(
+        &self,
+        datamodel: &mut dyn Datamodel,
+        receiver: &Mutex<Receiver<Box<Event>>>,
+        waiting: &mut VecDeque<Box<Event>>,
+        caller_invoke_id: &InvokeId,
+    ) -> Option<Box<Event>> {
+        #[cfg(feature = "Trace")]
+        let control = get_global!(datamodel).control.clone();
+        #[cfg(feature = "Trace")]
+        let is_permitted = || control.as_ref().is_none_or(|c| c.permit_event());
+        #[cfg(not(feature = "Trace"))]
+        let is_permitted = || true;
+        loop {
+            #[cfg(feature = "Trace")]
+            while let Some(evaluation) = control.as_ref().and_then(|c| c.next_evaluation()) {
+                let expression = crate::datamodel::str_to_source(&evaluation.expression);
+                evaluation.finish(datamodel.execute_expression(&expression));
+            }
+            while waiting
+                .front()
+                .is_some_and(|event| self.is_ignored_event(datamodel, event, caller_invoke_id))
+            {
+                waiting.pop_front();
+            }
+            // The internal queue is not empty if e.g. a delayed event was added by a timer.
+            let has_internal_event = !get_global!(datamodel).internalQueue.isEmpty();
+            if (has_internal_event || !waiting.is_empty()) && is_permitted() {
+                return if has_internal_event {
+                    None
+                } else {
+                    waiting.pop_front()
+                };
+            }
+            let event = receiver.lock().unwrap().recv().unwrap();
+            if self.isCancelEvent(&event) {
+                // Only overtakes other events if the session is paused.
+                return Some(event);
+            }
+            if event.name.ne(EVENT_WAKE_UP) {
+                waiting.push_back(event);
+            }
+        }
+    }
+
+    /// W3C says:
+    /// Once it cancels the invoked session, the Processor MUST ignore any events
+    /// it receives from that session. In particular it MUST NOT not insert them
+    /// into the external event queue of the invoking session.
+    fn is_ignored_event(
+        &self,
+        datamodel: &mut dyn Datamodel,
+        event: &Event,
+        caller_invoke_id: &InvokeId,
+    ) -> bool {
+        if event.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
+            return false;
+        }
+        // Other unknown ids are legal: If the sender was invoked by some other session, the event
+        // contains the id of that invocation.
+        let is_ignored = event.invoke_id.as_ref().is_some_and(|invoke_id| {
+            caller_invoke_id.ne(invoke_id)
+                && get_global!(datamodel).cancelled_invokes.contains(invoke_id)
+        });
+        #[cfg(feature = "Debug")]
+        if is_ignored {
+            debug!(
+                "Ignore event {} from invoke {:?}",
+                event.name, event.invoke_id
+            );
+        }
+        is_ignored
     }
 
     /// *W3C says*:
