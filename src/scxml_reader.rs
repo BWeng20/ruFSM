@@ -1801,6 +1801,8 @@ impl ReaderState {
                 Some(first_state) => {
                     let mut t = Transition::new();
                     state.initial = t.id;
+                    // Same as for the attribute. Otherwise the root is entered like a state.
+                    t.transition_type = TransitionType::Internal;
                     t.source = state.id;
                     t.target.push(*first_state);
                     self.fsm.transitions.insert(t.id, t);
@@ -2144,7 +2146,10 @@ pub fn parse_from_xml_with_includes(
 mod tests {
     use std::collections::HashMap;
 
+    use crate::actions::ActionWrapper;
     use crate::common::debug;
+    use crate::fsm::FinishMode;
+    use crate::fsm_executor::FsmExecutor;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
@@ -2166,6 +2171,34 @@ mod tests {
             "{}",
             xml
         );
+    }
+
+    /// The root element is no state, so it must never be part of the configuration.
+    #[test]
+    fn root_is_not_entered() {
+        for initial in ["", "initial='s'"] {
+            let xml = format!(
+                "<scxml datamodel='null' {}><state id='s'><transition target='pass'/></state>\
+                 <final id='pass'/></scxml>",
+                initial
+            );
+            let mut session = FsmExecutor::new_without_io_processor()
+                .execute_with_data_from_xml(
+                    &xml,
+                    ActionWrapper::new(),
+                    &[],
+                    None,
+                    &String::new(),
+                    FinishMode::KEEP,
+                    #[cfg(feature = "Trace")]
+                    TraceMode::NONE,
+                )
+                .unwrap();
+            session.thread.take().unwrap().join().unwrap();
+            let global = session.global_data.lock().unwrap();
+            let configuration = global.final_configuration.clone().unwrap();
+            assert_eq!(configuration, ["pass"], "{}", xml);
+        }
     }
 
     /// Runs the content in "onentry" with all available datamodels. After that, "condition" has to

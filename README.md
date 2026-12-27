@@ -57,6 +57,7 @@ This results in a minimal release binary size of approximately **1.4 MiB**.
 | Trace_Method | Enables tracing of method calls in the FSM.         |                | [^2]                                |
 | Trace_State  | Enables tracing of state changes in the FSM.        |                | [^2]                                |
 | Trace_Event  | Enables tracing of events in the FSM.               |                | [^2]                                |
+| Trace_Records | Adds structured traces for programs, see [Tracer](#tracer). Includes `Trace_State` and `Trace_Event`. | serde, serde_json | |
 | Debug_Reader | Enables extensive debug output for the SCXML reader.|                | _don't use it!_                     |
 | Debug        | Enables additional internal debug output.           |                | _don't use it!_                     |
 
@@ -81,6 +82,16 @@ The default-tracer simply prints the traced actions. If the Remote-Trace-Server-
 started that can be used by remote-clients (_to be done_).
 
 The Tracer has different flags to control what is traced, see Enum [TraceMode](src/tracer/mod.rs) for details.
+
+Programs can get structured traces (feature `Trace_Records`): sessions, states, transitions and events, independent of the trace mode.
+They can be converted to JSON. A slow reader never blocks the FSM, instead it misses the oldest records.
+
+```rust
+let history = Arc::new(TraceHistory::new(10_000));
+set_tracer_factory(Box::new(RecordTracerFactory::new(history.clone())));
+// Start some sessions, then read the traces:
+let records = history.wait_after(0, Duration::from_secs(1));
+```
 
 ## How To Use
 
@@ -147,7 +158,7 @@ For the detailed test process see [Test Readme](test/w3c/README.md) and for the 
 + Design and implement some meaning full I/O-processor as the "basic-html" is not usable for production.
   + MQTT?
   + REST-API?
-  + Some fast Domain-Socket (linux) / Pipe (Windows) based I/O-Processor? 
+  + Some fast Domain-Socket (linux & Windows) based I/O-Processor? 
 
 
 

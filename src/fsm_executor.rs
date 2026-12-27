@@ -289,7 +289,8 @@ impl FsmExecutor {
     }
 
     /// Loads and starts the specified FSM with some data set.\
-    /// Normally used if a child-FSM is started from a parent FSM.
+    /// Normally used if a child-FSM is started from a parent FSM.\
+    /// invoke_id - Empty if the session is not started by an \<invoke\>.
     pub fn execute_with_data(
         &mut self,
         uri: &str,
@@ -341,7 +342,7 @@ impl FsmExecutor {
 
         match sm {
             Ok(mut fsm) => {
-                fsm.caller_invoke_id = Some(invoke_id.clone());
+                fsm.caller_invoke_id = Some(invoke_id.clone()).filter(|id| !id.is_empty());
                 fsm.parent_session_id = parent;
                 let session = fsm::start_fsm_with_data(
                     fsm,
@@ -387,7 +388,7 @@ impl FsmExecutor {
 
         match sm {
             Ok(mut fsm) => {
-                fsm.caller_invoke_id = Some(invoke_id.clone());
+                fsm.caller_invoke_id = Some(invoke_id.clone()).filter(|id| !id.is_empty());
                 fsm.parent_session_id = parent;
                 let session = fsm::start_fsm_with_data_and_finish_mode(
                     fsm,

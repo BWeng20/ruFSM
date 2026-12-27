@@ -201,6 +201,8 @@ pub fn start_fsm_with_data_and_finish_mode(
                 gc.io_processors.insert(t.to_string(), p.clone());
             }
         }
+        #[cfg(feature = "Trace")]
+        gc.tracer.session_started(session_id, &sm);
     }
 
     let thread = thread::Builder::new()
@@ -211,6 +213,11 @@ pub fn start_fsm_with_data_and_finish_mode(
         .spawn(move || {
             #[cfg(feature = "Debug")]
             debug!("SM Session {} starting...", session_id);
+            #[cfg(feature = "Trace")]
+            let _session_end = SessionEndTrace {
+                session_id,
+                global_data: global_data.clone(),
+            };
             {
                 let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &options);
                 {
@@ -253,6 +260,24 @@ pub fn start_fsm_with_data_and_finish_mode(
 
     let _ = session.thread.insert(thread.unwrap());
     session
+}
+
+/// Traces the end of the session if dropped, so also if the session was aborted by a panic.
+#[cfg(feature = "Trace")]
+struct SessionEndTrace {
+    session_id: SessionId,
+    global_data: GlobalDataArc,
+}
+
+#[cfg(feature = "Trace")]
+impl Drop for SessionEndTrace {
+    fn drop(&mut self) {
+        // After a panic the lock is possibly poisoned.
+        let global = self.global_data.lock().unwrap_or_else(|e| e.into_inner());
+        global
+            .tracer
+            .session_ended(self.session_id, thread::panicking());
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1267,7 +1292,7 @@ impl GlobalData {
 #[derive(Debug, Clone)]
 pub enum FinishMode {
     DISPOSE,
-    KEEP
+    KEEP,
 }
 
 /// Represents some external session.
@@ -2034,6 +2059,8 @@ impl Fsm {
             let mut content: Vec<ExecutableContentId> = Vec::new();
             {
                 let s = self.get_state_by_id(*sid);
+                #[cfg(feature = "Trace_State")]
+                self.trace_exit_state(datamodel, s);
                 content.extend_from_slice(s.onexit.as_slice());
             }
             for ct in content {
@@ -2380,6 +2407,10 @@ impl Fsm {
                     debug!("Enabled Transition {}", transition);
                 }
             }
+        }
+        #[cfg(feature = "Trace_State")]
+        for tid in enabledTransitions.iterator() {
+            self.trace_transition(datamodel, self.get_transition_by_id(*tid));
         }
         self.exitStates(datamodel, enabledTransitions);
         self.executeTransitionContent(datamodel, enabledTransitions);
@@ -3643,6 +3674,12 @@ impl Fsm {
         let gd = get_global_s!(datamodel);
         let session_id = gd.session_id;
         gd.tracer.trace_exit_state(session_id, state)
+    }
+
+    #[cfg(feature = "Trace")]
+    pub fn trace_transition(&self, datamodel: &dyn Datamodel, transition: &Transition) {
+        let gd = get_global_s!(datamodel);
+        gd.tracer.trace_transition(gd.session_id, self, transition)
     }
 
     #[cfg(feature = "Trace_Method")]

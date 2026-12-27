@@ -199,6 +199,8 @@ pub fn get_features() -> Vec<&'static str> {
         "Trace_State",
         #[cfg(feature = "Trace_Event")]
         "Trace_Event",
+        #[cfg(feature = "Trace_Records")]
+        "Trace_Records",
         #[cfg(feature = "Debug")]
         "Debug",
     ]

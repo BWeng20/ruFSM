@@ -1,5 +1,8 @@
 //! The Tracer module, monitoring and remote-control.
 
+#[cfg(feature = "Trace_Records")]
+pub mod trace_records;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -12,7 +15,7 @@ use lazy_static::lazy_static;
 use crate::common::info;
 use crate::common::ArgOption;
 use crate::fsm;
-use crate::fsm::{Event, OrderedSet, SessionId, State};
+use crate::fsm::{Event, Fsm, OrderedSet, SessionId, State, Transition};
 
 /// Trace mode for FSM Tracer.
 #[derive(Debug, Clone, PartialEq, Copy, Hash, Eq)]
@@ -114,6 +117,48 @@ pub trait Tracer: Send + Debug {
                 )
                 .as_str(),
             )
+        }
+    }
+
+    /// Called before the session is started.
+    fn session_started(&self, session_id: SessionId, fsm: &Fsm) {
+        #[cfg(feature = "Trace_State")]
+        if self.is_trace(TraceMode::STATES) {
+            self.trace(
+                session_id,
+                format!("Session started <{}>", fsm.name).as_str(),
+            );
+        }
+    }
+
+    /// Called after the session has ended.\
+    /// failed - True if the session was aborted by a panic.
+    fn session_ended(&self, session_id: SessionId, failed: bool) {
+        #[cfg(feature = "Trace_State")]
+        if self.is_trace(TraceMode::STATES) {
+            let what = if failed { "failed" } else { "ended" };
+            self.trace(session_id, format!("Session {}", what).as_str());
+        }
+    }
+
+    /// Called by FSM if a transition is taken, before any state is left.
+    fn trace_transition(&self, session_id: SessionId, fsm: &Fsm, t: &Transition) {
+        #[cfg(feature = "Trace_State")]
+        if self.is_trace(TraceMode::STATES) {
+            let targets: Vec<&str> = t
+                .target
+                .iter()
+                .map(|id| fsm.get_state_by_id(*id).name.as_str())
+                .collect();
+            self.trace(
+                session_id,
+                format!(
+                    "Transition <{}> -> <{}>",
+                    fsm.get_state_by_id(t.source).name,
+                    targets.join(" ")
+                )
+                .as_str(),
+            );
         }
     }
 

@@ -975,6 +975,9 @@ impl Display for SourceCode {
     }
 }
 
+/// Shown instead of data that is currently locked.
+const LOCKED_DATA_TEXT: &str = "<locked arc>";
+
 /// Data Variant used to handle data in a type-safe but Datamodel-agnostic way.
 #[derive(Clone)]
 pub enum Data {
@@ -1054,6 +1057,55 @@ pub(crate) fn json_to_data(value: serde_json::Value, max_integer: u64) -> Data {
                 .map(|(key, item)| (key, create_data_arc(json_to_data(item, max_integer))))
                 .collect(),
         ),
+    }
+}
+
+/// Converts data to JSON, with the same results as "JSON.stringify" in ECMAScript:
+/// * Whole numbers have no fraction.
+/// * Undefined members of maps are skipped.
+/// * Undefined elements of arrays and numbers that don't exist in JSON are replaced by null.
+///
+/// wait - If false, the function never blocks, locked elements are replaced by a text.
+#[cfg(any(feature = "BasicHttpEventIOProcessor", feature = "Trace_Records"))]
+pub(crate) fn data_to_json(data: &Data, wait: bool) -> serde_json::Value {
+    use serde_json::Value;
+
+    let element_to_json = |element: &DataArc| {
+        if wait {
+            Some(element.lock().unwrap())
+        } else {
+            element.arc.try_lock().ok()
+        }
+        .map_or_else(
+            || Some(Value::from(LOCKED_DATA_TEXT)),
+            |guard| match guard.deref() {
+                Data::None() => None,
+                value => Some(data_to_json(value, wait)),
+            },
+        )
+    };
+    match data {
+        Data::Integer(v) => Value::from(*v),
+        Data::Double(v) if v.fract() == 0.0 && v.abs() < 1e15 => Value::from(*v as i64),
+        Data::Double(v) => {
+            if !v.is_finite() {
+                error!("{} can't be represented in JSON, null is used", v);
+            }
+            Value::from(*v)
+        }
+        Data::Boolean(v) => Value::from(*v),
+        Data::Array(items) => items
+            .iter()
+            .map(|item| element_to_json(item).unwrap_or(Value::Null))
+            .collect(),
+        Data::Map(members) => Value::Object(
+            members
+                .iter()
+                .filter_map(|(name, member)| Some((name.clone(), element_to_json(member)?)))
+                .collect(),
+        ),
+        Data::Null() | Data::None() => Value::Null,
+        Data::String(_) | Data::Error(_) | Data::Source(_) => Value::from(data.to_string()),
     }
 }
 
@@ -1293,7 +1345,7 @@ impl DataArc {
                 write!(f, "{}", val.deref())
             }
             Err(_) => {
-                write!(f, "<locked arc>")
+                write!(f, "{}", LOCKED_DATA_TEXT)
             }
         }
     }

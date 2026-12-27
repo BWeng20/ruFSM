@@ -37,7 +37,7 @@ name = "rufsm"
 path = "src/lib.rs"
 
 [features]
-default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "ECMAScriptModel"]
+default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "Trace_Records", "ECMAScriptModel"]
 ECMAScriptModel = ["boa_engine", "boa_gc", "serde_json"]
 RfsmExpressionModel = ["ExpressionEngine", "serde_json"]
 BasicHttpEventIOProcessor = ["ureq", "url", "rocket", "serde_json"]
@@ -59,6 +59,8 @@ EnvLog = ["env_logger"]
 Trace_Method = [ "Trace" ]
 Trace_State = [ "Trace"  ]
 Trace_Event = [ "Trace"  ]
+# Structured traces for programs
+Trace_Records = [ "Trace_State", "Trace_Event", "serde", "serde_json", "serde/serde_derive" ]
 Debug = [ "Trace_Event", "Trace_State", "Trace_Method" ]
 
 [dependencies]

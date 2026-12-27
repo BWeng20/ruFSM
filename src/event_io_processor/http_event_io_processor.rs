@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::IpAddr;
-use std::ops::Deref;
 use std::time::Duration;
 
 use rocket::data::{FromData, Limits};
@@ -22,11 +21,10 @@ use rocket::tokio::sync::oneshot;
 use rocket::{post, Build, Rocket, Shutdown};
 use rocket::{route, Request, Response};
 use rocket::{routes, Config};
-use serde_json::Value;
 use url::Url;
 
 use crate::common::{debug, error, info, ArgOption};
-use crate::datamodel::{Data, GlobalDataArc, BASIC_HTTP_EVENT_PROCESSOR};
+use crate::datamodel::{data_to_json, Data, GlobalDataArc, BASIC_HTTP_EVENT_PROCESSOR};
 use crate::event_io_processor::{EventIOProcessor, ExternalQueueContainer};
 use crate::fsm::{Event, ParamPair, SessionId};
 use crate::fsm_executor::ExecutorStateArc;
@@ -220,43 +218,11 @@ fn rocket_receive_event(
     }
 }
 
-/// Converts data to JSON, with the same results as "JSON.stringify" in ECMAScript:
-/// * Whole numbers have no fraction.
-/// * Undefined members of maps are skipped.
-/// * Undefined elements of arrays and numbers that don't exist in JSON are replaced by null.
-fn data_to_json(data: &Data) -> Value {
-    match data {
-        Data::Integer(v) => Value::from(*v),
-        Data::Double(v) if v.fract() == 0.0 && v.abs() < 1e15 => Value::from(*v as i64),
-        Data::Double(v) => {
-            if !v.is_finite() {
-                error!("{} can't be represented in JSON, null is used", v);
-            }
-            Value::from(*v)
-        }
-        Data::Boolean(v) => Value::from(*v),
-        Data::Array(items) => items
-            .iter()
-            .map(|item| data_to_json(&item.lock().unwrap()))
-            .collect(),
-        Data::Map(members) => Value::Object(
-            members
-                .iter()
-                .map(|(name, member)| (name, member.lock().unwrap()))
-                .filter(|(_, member)| !matches!(member.deref(), Data::None()))
-                .map(|(name, member)| (name.clone(), data_to_json(&member)))
-                .collect(),
-        ),
-        Data::Null() | Data::None() => Value::Null,
-        Data::String(_) | Data::Error(_) | Data::Source(_) => Value::from(data.to_string()),
-    }
-}
-
 /// Get the text to transmit and true if it is JSON.\
 /// Only arrays and maps are converted, other values are sent as plain text.
 fn serialize_data(data: &Data) -> (String, bool) {
     match data {
-        Data::Array(_) | Data::Map(_) => (data_to_json(data).to_string(), true),
+        Data::Array(_) | Data::Map(_) => (data_to_json(data, true).to_string(), true),
         _ => (data.to_string(), false),
     }
 }
