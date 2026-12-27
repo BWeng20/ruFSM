@@ -7,11 +7,10 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::string::ToString;
 
-use boa_engine::ast::expression::Identifier;
 use boa_engine::ast::operations::lexically_declared_names;
 use boa_engine::ast::scope::Scope;
 use boa_engine::context::ContextBuilder;
-use boa_engine::interner::Interner;
+use boa_engine::interner::{Interner, Sym};
 use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::parser::Parser;
@@ -126,23 +125,23 @@ fn text_to_string(text: &str) -> String {
 /// * Maps are converted to plain objects, the content can be accessed by "map.key".
 fn data_value_to_js(data: &Data, context: &mut Context) -> JsValue {
     match data {
-        Data::None() => JsValue::Undefined,
-        Data::Null() => JsValue::Null,
+        Data::None() => JsValue::undefined(),
+        Data::Null() => JsValue::null(),
         Data::Integer(v) if v.unsigned_abs() <= MAX_SAFE_INTEGER => JsValue::from(*v),
-        Data::Integer(v) => JsValue::BigInt(JsBigInt::from(*v)),
-        Data::Double(v) => JsValue::Rational(*v),
-        Data::Boolean(v) => JsValue::Boolean(*v),
-        Data::String(v) => JsValue::String(js_string!(v.clone())),
+        Data::Integer(v) => JsValue::from(JsBigInt::from(*v)),
+        Data::Double(v) => JsValue::rational(*v),
+        Data::Boolean(v) => JsValue::from(*v),
+        Data::String(v) => JsValue::from(js_string!(v.clone())),
         Data::Array(v) => {
-            let js_array = JsArray::new(context);
+            let mut values = Vec::with_capacity(v.len());
             for data in v {
                 let djs = match data.lock() {
                     Ok(l) => data_value_to_js(l.deref(), context),
-                    Err(_) => JsValue::Null,
+                    Err(_) => JsValue::null(),
                 };
-                let _ = js_array.push(djs, context);
+                values.push(djs);
             }
-            JsValue::from(js_array)
+            JsArray::from_iter(values, context).into()
         }
         Data::Map(v) => {
             let js_object = JsObject::with_object_proto(context.intrinsics());
@@ -152,15 +151,15 @@ fn data_value_to_js(data: &Data, context: &mut Context) -> JsValue {
             }
             JsValue::from(js_object)
         }
-        Data::Error(_error) => JsValue::Null,
-        Data::Source(source) => JsValue::String(js_string!(source.source.clone())),
+        Data::Error(_error) => JsValue::null(),
+        Data::Source(source) => JsValue::from(js_string!(source.source.clone())),
     }
 }
 
 fn option_to_js_value(val: &Option<String>) -> JsValue {
     match val {
         Some(s) => JsValue::from(js_string!(s.clone())),
-        None => JsValue::Undefined,
+        None => JsValue::undefined(),
     }
 }
 
@@ -186,7 +185,13 @@ fn new_read_only_view(object: JsObject, context: &mut Context) -> JsValue {
         .set_prototype_of(reject_change)
         .prevent_extensions(reject_change)
         .build(context)
-        .into()
+        .map_or_else(
+            |err| {
+                error!("Failed to create a read-only object: {}", err);
+                JsValue::undefined()
+            },
+            JsValue::from,
+        )
 }
 
 #[derive(JsData, Finalize)]
@@ -220,7 +225,7 @@ impl ECMAScriptDatamodel {
         };
         // W3C: _event must not be bound until the first event is processed. "typeof _event" is
         // "undefined" until then, but scripts can't use the name for something else.
-        datamodel.set_system_variable(EVENT_VARIABLE_NAME, JsValue::Undefined);
+        datamodel.set_system_variable(EVENT_VARIABLE_NAME, JsValue::undefined());
         datamodel
     }
 
@@ -425,8 +430,8 @@ impl ECMAScriptDatamodel {
         else {
             return Ok(());
         };
-        let is_system_variable = |name: &Identifier| {
-            let name = interner.resolve_expect(name.sym()).to_string();
+        let is_system_variable = |name: &Sym| {
+            let name = interner.resolve_expect(*name).to_string();
             self.system_variables.contains_key(&name)
         };
         if lexically_declared_names(&ast)
@@ -532,7 +537,6 @@ impl ECMAScriptDatamodel {
         let function = self.eval(&source)?;
         function
             .as_callable()
-            .cloned()
             .ok_or_else(|| JsNativeError::typ().with_message("Illegal location").into())
     }
 
@@ -575,7 +579,7 @@ impl ECMAScriptDatamodel {
     pub fn data_arc_to_js(&mut self, data: &DataArc) -> JsValue {
         match data.lock() {
             Ok(l) => self.data_value_to_js(l.deref()),
-            Err(_) => JsValue::Null,
+            Err(_) => JsValue::null(),
         }
     }
 
@@ -644,12 +648,12 @@ impl ECMAScriptDatamodel {
                         .data
                         .contains(state_id)
                     {
-                        return Ok(JsValue::Boolean(true));
+                        return Ok(JsValue::from(true));
                     }
                 }
             }
         }
-        Ok(JsValue::Boolean(false))
+        Ok(JsValue::from(false))
     }
 
     fn log_js(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Result<JsValue, JsError> {
@@ -658,7 +662,7 @@ impl ECMAScriptDatamodel {
             msg.push_str(js_to_string(arg, ctx).as_str());
         }
         info!("{}", msg);
-        Ok(JsValue::Null)
+        Ok(JsValue::null())
     }
 }
 
@@ -777,11 +781,11 @@ impl Datamodel for ECMAScriptDatamodel {
                                 // raise place error.execution in the internal event queue and MUST
                                 // create an empty data element in the data model with the specified id.
                                 self.internal_error_execution();
-                                JsValue::Undefined
+                                JsValue::undefined()
                             }
                         }
                     } else {
-                        JsValue::Null
+                        JsValue::null()
                     }
                 } else {
                     self.data_value_to_js(data_guard.deref())
@@ -789,7 +793,7 @@ impl Datamodel for ECMAScriptDatamodel {
                 self.set_variable(name.as_str(), js_value);
             } else {
                 // If this fails, the error is raised later with the value.
-                _ = self.set_js_property(name.as_str(), JsValue::Undefined);
+                _ = self.set_js_property(name.as_str(), JsValue::undefined());
             }
         }
     }
@@ -838,7 +842,7 @@ impl Datamodel for ECMAScriptDatamodel {
     fn set_event(&mut self, event: &crate::fsm::Event) {
         let data_value = match &event.param_values {
             None => match &event.content {
-                None => JsValue::Undefined,
+                None => JsValue::undefined(),
                 Some(Data::String(text)) if event.content_is_text => {
                     self.data_value_to_js(&event_text_to_data(text))
                 }
@@ -858,7 +862,7 @@ impl Datamodel for ECMAScriptDatamodel {
                 for (dn, dv) in data {
                     data_object_initializer.property(dn, dv, Attribute::all());
                 }
-                JsValue::Object(data_object_initializer.build())
+                JsValue::from(data_object_initializer.build())
             }
         };
 

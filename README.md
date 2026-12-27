@@ -21,11 +21,11 @@ The main functional feature switches of the project:
 
 | Name                      | Description                                                                                                     | Related Crates        | Impact on Size<br/>of Release Build [^1] |
 |---------------------------|-----------------------------------------------------------------------------------------------------------------|------------------------|-------------------------------------------|
-| ECMAScriptModel           | Adds an ECMAScript datamodel implementation.                                                                    | boa_engine, serde_json | + ~ 10.25 MiB                              |
-| xml                       | Enables reading SCXML (XML) files.                                                                              | quick-xml, ureq, url   | + ~ 2.07 MiB                               |
-| RfsmExpressionModel       | Adds a datamodel implementation based on the internal Expression Engine.                                        | serde_json             | + ~ 0.17 MiB                               |
+| ECMAScriptModel           | Adds an ECMAScript datamodel implementation.                                                                    | boa_engine, serde_json | + ~ 12.69 MiB                              |
+| xml                       | Enables reading SCXML (XML) files.                                                                              | quick-xml, ureq, url   | + ~ 3.45 MiB                               |
+| RfsmExpressionModel       | Adds a datamodel implementation based on the internal Expression Engine.                                        | serde_json             | + ~ 0.27 MiB                               |
 | serializer                | Support for reading/writing FSMs in a binary property format – as an alternative to XML.                        |                        | + ~ 0.1 MiB                                |
-| BasicHttpEventIOProcessor | Adds an implementation of BasicHttpEventIOProcessor.                                                            | rocket, ureq, serde_json | + ~ 4.97 MiB                               |
+| BasicHttpEventIOProcessor | Adds an implementation of BasicHttpEventIOProcessor.                                                            | rocket, ureq, url, serde_json | + ~ 6.08 MiB                               |
 | json-config               | The test tool can read configurations in JSON.                                                                  | serde_json             | + ~ 0.003 MiB                              |
 | yaml-config               | The test tool can read configurations in YAML.                                                                  | yaml-rust              | – ~ 0.001 MiB                              |
 | EnvLog                    | Uses the `env_log` crate as a logging backend. Otherwise, `std::println` is used.                               | env_log                | + ~ 1.21 MiB                               |
@@ -112,7 +112,9 @@ To add new data-models, use function `rufsm::fsm::register_datamodel`.
 
 + EMCAScript-Datamodel, use `datamodel="ecmascript"`. Available if feature _"ECMAScriptModel"_ is turned on.<br/>
   System variables like `_event` and their members are read-only, attempts to change them raise `error.execution`. Only the content of `_event.data` can be changed.
-+ The Null-Datamodel, use `datamodel="null"`
++ The Null-Datamodel, use `datamodel="null"`. Also used if there is no attribute `datamodel`.<br/>
+  It has no data, scripts or expressions, conditions support only a single `In('stateId')`. Elements like `<raise>`, `<if>`, `<send>` and `<cancel>` work, `<log>` prints `expr` as it is written.
+  `<script>`, `<assign>`, `<foreach>` and attributes with expressions, e.g. `eventexpr`, raise `error.execution`.
 + Internal Expression Engine Datamodel, use `datamodel="rfsm-expression"`. Available if feature _"RfsmExpressionModel"_ is turned on.
 
 As the EMCAScript-Datamodel is based on boa-engine, it results in a huge binary. 

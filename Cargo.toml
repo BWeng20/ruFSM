@@ -40,7 +40,7 @@ path = "src/lib.rs"
 default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "ECMAScriptModel"]
 ECMAScriptModel = ["boa_engine", "boa_gc", "serde_json"]
 RfsmExpressionModel = ["ExpressionEngine", "serde_json"]
-BasicHttpEventIOProcessor = ["ureq", "rocket", "serde_json"]
+BasicHttpEventIOProcessor = ["ureq", "url", "rocket", "serde_json"]
 yaml-config = ["yaml-rust"]
 json-config = ["serde", "serde_json", "serde/serde_derive"]
 serializer = []
@@ -67,11 +67,11 @@ log = "0.4"
 timer = "0.2"
 chrono = "0.4"
 lazy_static = "1.4"
-quick-xml = { version = "0.36", features = ["serialize"],  optional = true }
-boa_engine = { version = "0.20", optional = true }
-boa_gc = { version = "0.20", optional = true }
+quick-xml = { version = "0.43", features = ["serialize"],  optional = true }
+boa_engine = { version = "0.22", default-features = false, optional = true }
+boa_gc = { version = "0.22", optional = true }
 env_logger = { version = "0.11", optional = true }
-ureq = { version = "2.12", optional = true }
+ureq = { version = "3.6", optional = true }
 url =  { version = "2.5", optional = true }
 tokio = { version = "1.38", features = ["rt","macros", "rt-multi-thread" ] }
 serde_json = { version = "1.0.117", optional = true }

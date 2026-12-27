@@ -265,6 +265,13 @@ pub trait Datamodel {
         self.execute(expression)
     }
 
+    /// Executes the expression of \<log\>. For errors the same rules as for
+    /// [execute](Datamodel::execute) apply.\
+    /// Needs to be implemented only if the datamodel has no expressions.
+    fn execute_log_expression(&mut self, expression: &Data) -> Result<DataArc, String> {
+        self.execute_expression(expression)
+    }
+
     /// Executes a for-each loop.\
     /// If the array or the item is illegal, "error.execution" is put inside the internal event queue
     /// and false is returned. In this case or if the body returns false, the caller has to abort the
@@ -470,8 +477,20 @@ impl NullDatamodel {
             actions: HashMap::new(),
         }
     }
+
+    /// Logs the use of something that this datamodel doesn't support and returns the message.
+    fn unsupported(what: &str, source: &str) -> String {
+        let msg = format!("Not supported by the null datamodel: {} '{}'", what, source);
+        error!("{}", msg);
+        msg
+    }
 }
 
+/// *W3C says*:
+/// There is no location or value expression language and no scripting language. The \<foreach\>
+/// element and the elements defined in "5 Data Model and Data Manipulation" are not supported.
+///
+/// All other executable content is executed. Unsupported parts raise "error.execution".
 impl Datamodel for NullDatamodel {
     fn global(&mut self) -> &mut GlobalDataArc {
         &mut self.global
@@ -518,13 +537,19 @@ impl Datamodel for NullDatamodel {
         // nothing to do
     }
 
-    fn assign(&mut self, _left_expr: &Data, _right_expr: &Data) -> bool {
-        // nothing to do
-        true
+    fn set_by_location(&mut self, location: &str, _data: Data) -> Result<(), String> {
+        Err(Self::unsupported("location", location))
     }
 
-    fn get_by_location(&mut self, _name: &str) -> Result<DataArc, String> {
-        Err("unimplemented".to_string())
+    fn assign(&mut self, left_expr: &Data, _right_expr: &Data) -> bool {
+        Self::unsupported("<assign> to", &left_expr.to_string());
+        self.internal_error_execution();
+        false
+    }
+
+    fn get_by_location(&mut self, location: &str) -> Result<DataArc, String> {
+        self.internal_error_execution();
+        Err(Self::unsupported("location", location))
     }
 
     fn clear(self: &mut NullDatamodel) {}
@@ -533,19 +558,31 @@ impl Datamodel for NullDatamodel {
         println!("{}", msg);
     }
 
-    fn execute(&mut self, _script: &Data) -> Result<DataArc, String> {
-        Err("unimplemented".to_string())
+    fn execute(&mut self, script: &Data) -> Result<DataArc, String> {
+        Err(Self::unsupported(
+            "script or expression",
+            &script.to_string(),
+        ))
+    }
+
+    /// *W3C says*:
+    /// The SCXML processor MUST ensure that \<log\> has no side-effects on document interpretation.
+    ///
+    /// As there are no expressions, the text is logged as it is.
+    fn execute_log_expression(&mut self, expression: &Data) -> Result<DataArc, String> {
+        Ok(create_data_arc(expression.clone()))
     }
 
     fn execute_for_each(
         &mut self,
-        _array_expression: &Data,
+        array_expression: &Data,
         _item: &str,
         _index: &str,
         _execute_body: &mut dyn FnMut(&mut dyn Datamodel) -> bool,
     ) -> bool {
-        // nothing to do
-        true
+        Self::unsupported("<foreach> over", &array_expression.to_string());
+        self.internal_error_execution();
+        false
     }
 
     /// *W3C says*:
@@ -557,32 +594,38 @@ impl Datamodel for NullDatamodel {
         if lexer.next_token() == Token::Identifier("In".to_string())
             && lexer.next_token() == Token::Bracket('(')
         {
-            match lexer.next_token() {
-                Token::TString(state_name) | Token::Identifier(state_name) => {
-                    if lexer.next_token() != Token::Bracket(')') {
-                        return Err("Matching ')' is missing".to_string());
-                    } else {
-                        return match self.state_name_to_id.get(&state_name) {
-                            None => Err(format!("Illegal state name '{}'", state_name)),
-                            Some(state_id) => Ok(self
-                                .global
-                                .lock()
-                                .unwrap()
-                                .configuration
-                                .data
-                                .contains(state_id)),
-                        };
-                    }
+            if let Token::TString(state_name) | Token::Identifier(state_name) = lexer.next_token() {
+                // Nothing may follow, otherwise e.g. "In('a') and In('b')" would ignore the second part.
+                if lexer.next_token() == Token::Bracket(')') && lexer.next_token() == Token::EOE {
+                    return match self.state_name_to_id.get(&state_name) {
+                        None => {
+                            let msg =
+                                format!("Unknown state '{}' in condition '{}'", state_name, script);
+                            error!("{}", msg);
+                            Err(msg)
+                        }
+                        Some(state_id) => Ok(self
+                            .global
+                            .lock()
+                            .unwrap()
+                            .configuration
+                            .data
+                            .contains(state_id)),
+                    };
                 }
-                _ => {}
             }
         }
-        Err("Syntax error".to_string())
+        Err(Self::unsupported("condition", &script.to_string()))
     }
 
     #[allow(non_snake_case)]
-    fn executeContent(&mut self, _fsm: &Fsm, _content_id: ExecutableContentId) -> bool {
-        // Nothing
+    fn executeContent(&mut self, fsm: &Fsm, content_id: ExecutableContentId) -> bool {
+        let ec = fsm.executableContent.get((content_id - 1) as usize);
+        for e in ec.unwrap().iter() {
+            if !e.execute(self, fsm) {
+                return false;
+            }
+        }
         true
     }
 }

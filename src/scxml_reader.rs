@@ -3,19 +3,23 @@
 
 #![allow(clippy::doc_overindented_list_items)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, mem, str, string::String};
 
 use quick_xml::escape::unescape;
 use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::name::{Namespace, QName, ResolveResult};
+use quick_xml::{NsReader, Reader};
 use url::Url;
 
 #[cfg(feature = "Debug_Reader")]
@@ -37,7 +41,7 @@ use crate::fsm::{
 };
 
 pub type AttributeMap = HashMap<String, String>;
-pub type XReader<'a> = Reader<&'a [u8]>;
+pub type XReader<'a> = NsReader<&'a [u8]>;
 
 static DOC_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 static SOURCE_ID_COUNTER: AtomicUsize = AtomicUsize::new(1);
@@ -236,6 +240,7 @@ pub const TAG_ELSEIF: &str = "elseif";
 pub const ATTR_LABEL: &str = "label";
 pub const ATTR_EXPR: &str = "expr";
 
+pub const NS_SCXML: &str = "http://www.w3.org/2005/07/scxml";
 pub const NS_XINCLUDE: &str = "http://www.w3.org/2001/XInclude";
 
 /// Result of reader operations, errors are reported as text.
@@ -245,6 +250,8 @@ struct ReaderStackItem {
     current_state: StateId,
     current_transition: TransitionId,
     current_tag: String,
+    /// The tag with its namespace prefix, as written in the document.
+    qualified_tag: String,
 }
 
 impl ReaderStackItem {
@@ -253,6 +260,7 @@ impl ReaderStackItem {
             current_state: o.current_state,
             current_transition: o.current_transition,
             current_tag: o.current_tag.clone(),
+            qualified_tag: o.qualified_tag.clone(),
         }
     }
 }
@@ -286,6 +294,7 @@ impl ReaderState {
                 current_state: 0,
                 current_transition: 0,
                 current_tag: "".to_string(),
+                qualified_tag: "".to_string(),
             },
             fsm: Box::new(Fsm::new()),
             file: Path::new("Buffer").to_path_buf(),
@@ -319,10 +328,9 @@ impl ReaderState {
         // @TODO: reader needs a mutable reference to "content", for processing user content we need a read-only-ref.
         // How we can share instead of "clone"?
         let ct = self.content.clone();
-        let mut reader = Reader::from_str(ct.as_str());
+        let mut reader = XReader::from_str(ct.as_str());
         reader.config_mut().trim_text(true);
 
-        let mut txt = Vec::new();
         loop {
             match reader.read_event() {
                 Err(e) => {
@@ -336,27 +344,35 @@ impl ReaderState {
                     ));
                 }
                 Ok(Event::Eof) => break,
+                Ok(Event::Start(e)) if Self::is_foreign(&reader, &e) => {
+                    #[cfg(feature = "Debug_Reader")]
+                    debug!("Ignored foreign element {}", e.name().as_ref());
+                    Self::read_to_end(&mut reader, e.name())?;
+                }
+                Ok(Event::Empty(e)) if Self::is_foreign(&reader, &e) => {
+                    #[cfg(feature = "Debug_Reader")]
+                    debug!("Ignored foreign element {}", e.name().as_ref());
+                }
                 Ok(Event::Start(e)) => {
                     self.start_element(&mut reader, &e, true)?;
                 }
                 Ok(Event::End(e)) => {
-                    self.end_element(Self::tag_name(&e.local_name())?)?;
+                    self.end_element(e.local_name().as_ref())?;
                 }
                 Ok(Event::Empty(e)) => {
                     // Element without content.
                     self.start_element(&mut reader, &e, false)?;
-                    self.end_element(Self::tag_name(&e.local_name())?)?;
+                    self.end_element(e.local_name().as_ref())?;
                 }
-                Ok(Event::Text(e)) => txt.push(
-                    e.unescape()
-                        .map_err(|err| {
-                            format!("Error at position {}: {:?}", reader.buffer_position(), err)
-                        })?
-                        .into_owned(),
-                ),
+                // Text between the elements is ignored, but illegal references are errors.
+                Ok(Event::GeneralRef(e)) => {
+                    unescape(&format!("&{};", &*e)).map_err(|err| {
+                        format!("Error at position {}: {:?}", reader.buffer_position(), err)
+                    })?;
+                }
                 Ok(Event::Comment(_e)) => {
                     #[cfg(feature = "Debug_Reader")]
-                    debug!("Comment :{}", _e.unescape().unwrap())
+                    debug!("Comment :{}", &*_e)
                 }
 
                 // Ignore other
@@ -375,14 +391,10 @@ impl ReaderState {
         Ok("ok")
     }
 
-    /// Decodes a tag name.
-    fn tag_name<'a>(n: &'a quick_xml::name::LocalName<'a>) -> R<&'a str> {
-        str::from_utf8(n.as_ref()).map_err(|e| format!("Illegal tag name: {}", e))
-    }
-
-    fn push(&mut self, tag: &str) {
+    fn push(&mut self, tag: &str, qualified_tag: &str) {
         self.stack.push(ReaderStackItem::new(&self.current));
         self.current.current_tag = tag.to_string();
+        self.current.qualified_tag = qualified_tag.to_string();
     }
 
     fn pop(&mut self) {
@@ -708,20 +720,23 @@ impl ReaderState {
                 &_ => {
                     #[cfg(feature = "Debug_Reader")]
                     debug!("read from URL {}", url);
-                    let resp = ureq::get(url_s).call();
-                    match resp {
-                        Ok(r) => match r.status() {
-                            200..=299 => match r.into_string() {
+                    let agent: ureq::Agent = ureq::config::Config::builder()
+                        .timeout_connect(Some(Duration::from_secs(30)))
+                        .proxy(None)
+                        .build()
+                        .into();
+                    match agent.get(url.as_str()).call() {
+                        Ok(mut r) if r.status().is_success() => {
+                            match r.body_mut().read_to_string() {
                                 Ok(content) => Ok((content, None)),
                                 Err(err) => Err(format!("Failed to load from {}. {}", url_s, err)),
-                            },
-                            _ => Err(format!(
-                                "Failed to load from {}. Status {} {}",
-                                url_s,
-                                r.status(),
-                                r.status_text()
-                            )),
-                        },
+                            }
+                        }
+                        Ok(r) => Err(format!(
+                            "Failed to load from {}. Status {}",
+                            url_s,
+                            r.status()
+                        )),
                         Err(e) => Err(format!("Failed to download {}. {}", url_s, e)),
                     }
                 }
@@ -822,7 +837,7 @@ impl ReaderState {
         let expr = attr.get(ATTR_EXPR);
 
         let content = if has_content {
-            self.read_content(TAG_DATA, reader)?
+            self.read_content(reader)?
         } else {
             String::new()
         };
@@ -1093,7 +1108,7 @@ impl ReaderState {
         }
 
         let script_text = if has_content {
-            self.read_content(TAG_SCRIPT, reader)?
+            self.read_content(reader)?
         } else {
             String::new()
         };
@@ -1466,29 +1481,45 @@ impl ReaderState {
         Ok(())
     }
 
-    /// Reads the content until an end-tag is encountered.
-    /// Reads the content of an element.\
-    /// Text is decoded. Content that contains elements is returned as unmodified XML.
-    fn read_content(&mut self, tag: &str, reader: &mut XReader) -> R<String> {
-        let start = BytesStart::new(tag.to_string());
-        let end = start.to_end().into_owned();
+    /// Checks if an element belongs to some other namespace than SCXML or XInclude, for example
+    /// data of a graphical editor. Such elements are ignored with their content.\
+    /// Elements without a prefix or with an undeclared prefix are handled as SCXML.
+    fn is_foreign(reader: &XReader, e: &BytesStart) -> bool {
+        let name = e.name();
+        name.prefix().is_some()
+            && matches!(
+                reader.resolver().resolve_element(name).0,
+                ResolveResult::Bound(Namespace(ns)) if ns != NS_SCXML && ns != NS_XINCLUDE
+            )
+    }
 
-        let mut buf = Vec::new();
-        let content = match reader.read_to_end_into(end.name(), &mut buf) {
-            Ok(span) => {
-                let raw = self.content[(span.start as usize)..(span.end as usize)].trim();
-                let r = match decode_text(raw) {
-                    Some(text) => text.trim().to_string(),
-                    None => raw.to_string(),
-                };
-                #[cfg(feature = "Debug_Reader")]
-                debug!("{} content {} - {}: {}", tag, span.start, span.end, r);
-                r
-            }
-            Err(e) => {
-                return Err(format!("XML invalid. {}", e));
-            }
+    /// Skips the content of an element, including the end-tag. Returns the range of the content.
+    fn read_to_end(reader: &mut XReader, name: QName) -> R<Range<u64>> {
+        reader.read_to_end(name).map_err(|e| {
+            // The details are only available as source.
+            let details = e.source().map(|s| format!(": {}", s)).unwrap_or_default();
+            format!("XML invalid. {}{}", e, details)
+        })
+    }
+
+    /// Reads the content of the current element until its end-tag is encountered.\
+    /// Text is decoded. Content that contains elements is returned as unmodified XML.
+    fn read_content(&mut self, reader: &mut XReader) -> R<String> {
+        // Scripts often contain "&&", see "decode_text".
+        reader.config_mut().allow_dangling_amp = true;
+        let span = Self::read_to_end(reader, QName(&self.current.qualified_tag));
+        reader.config_mut().allow_dangling_amp = false;
+        let span = span?;
+        let raw = self.content[(span.start as usize)..(span.end as usize)].trim();
+        let content = match decode_text(raw) {
+            Some(text) => text.trim().to_string(),
+            None => raw.to_string(),
         };
+        #[cfg(feature = "Debug_Reader")]
+        debug!(
+            "{} content {} - {}: {}",
+            self.current.current_tag, span.start, span.end, content
+        );
         // Remove element from stack
         self.pop();
 
@@ -1502,7 +1533,7 @@ impl ReaderState {
         let expr = attr.get(ATTR_EXPR);
 
         let content = if has_content {
-            Some(self.read_content(TAG_CONTENT, reader)?)
+            Some(self.read_content(reader)?)
         } else {
             None
         };
@@ -1673,7 +1704,7 @@ impl ReaderState {
         let assign_text = if has_content {
             format!(
                 "\"{}\"",
-                self.read_content(TAG_ASSIGN, reader)?
+                self.read_content(reader)?
                     .replace("\"", "\\\"")
                     .replace("\n", " ")
             )
@@ -1786,13 +1817,13 @@ impl ReaderState {
 
     fn start_element(&mut self, reader: &mut XReader, e: &BytesStart, has_content: bool) -> R {
         let n = e.local_name();
-        let name = Self::tag_name(&n)?;
-        self.push(name);
+        let name = n.as_ref();
+        self.push(name, e.name().as_ref());
 
         #[cfg(feature = "Debug_Reader")]
         debug!("Start Element {}", name);
 
-        let attr = &decode_attributes(reader, &mut e.attributes())?;
+        let attr = &decode_attributes(&mut e.attributes())?;
 
         match name {
             TAG_INCLUDE => {
@@ -1954,7 +1985,7 @@ impl ReaderState {
             }
         }
 
-        self.push(TAG_INCLUDE);
+        self.push(TAG_INCLUDE, TAG_INCLUDE);
         Ok(())
     }
 
@@ -2004,24 +2035,12 @@ impl ReaderState {
 /**
  * Decodes attributes into a hash-map
  */
-fn decode_attributes(reader: &XReader, attr: &mut Attributes) -> R<AttributeMap> {
+fn decode_attributes(attr: &mut Attributes) -> R<AttributeMap> {
     attr.map(|attr_result| match attr_result {
         Ok(a) => {
-            let key = reader.decoder().decode(a.key.as_ref()).map_err(|err| {
-                format!(
-                    "unable to read attribute name {:?}, utf8 error {:?}",
-                    &a, err
-                )
-            })?;
-            let value = a
-                .decode_and_unescape_value(reader.decoder())
-                .map_err(|err| {
-                    format!(
-                        "unable to read attribute value  {:?}, utf8 error {:?}",
-                        &a, err
-                    )
-                })?;
-            Ok((key.to_string(), value.to_string()))
+            let value = unescape(&a.value)
+                .map_err(|err| format!("unable to read attribute value {:?}, {:?}", &a, err))?;
+            Ok((a.key.as_ref().to_string(), value.to_string()))
         }
         Err(err) => Err(format!(
             "unable to read key in DefaultSettings, err = {:?}",
@@ -2032,45 +2051,27 @@ fn decode_attributes(reader: &XReader, attr: &mut Attributes) -> R<AttributeMap>
 }
 
 /// Decodes XML text: references are replaced, CDATA sections are unwrapped and comments removed.\
-/// Returns None if the content contains elements or is not well-formed.
+/// Returns None if the content contains elements or is not well-formed. As scripts often contain
+/// "&&", a "&" without a reference is accepted.
 fn decode_text(raw: &str) -> Option<String> {
     let mut reader = Reader::from_str(raw);
+    reader.config_mut().allow_dangling_amp = true;
     let mut text = String::with_capacity(raw.len());
     loop {
         match reader.read_event() {
-            Ok(Event::Text(t)) => decode_references(str::from_utf8(&t).ok()?, &mut text),
-            Ok(Event::CData(t)) => text.push_str(str::from_utf8(&t).ok()?),
+            Ok(Event::Text(t)) => text.push_str(&t),
+            // In well-formed XML other references are illegal. They are not modified, for example
+            // "& b;" in the script "a && b;".
+            Ok(Event::GeneralRef(r)) => {
+                let reference = format!("&{};", &*r);
+                text.push_str(&unescape(&reference).unwrap_or(Cow::Borrowed(&reference)));
+            }
+            Ok(Event::CData(t)) => text.push_str(&t),
             Ok(Event::Comment(_)) => {}
             Ok(Event::Eof) => return Some(text),
             _ => return None,
         }
     }
-}
-
-/// Replaces character and predefined entity references, e.g. "&lt;".\
-/// In well-formed XML each other "&" is illegal. As scripts often contain "&&", these are accepted
-/// and not modified.
-fn decode_references(raw: &str, text: &mut String) {
-    let mut rest = raw;
-    while let Some(start) = rest.find('&') {
-        text.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let decoded = rest
-            .find(';')
-            .and_then(|end| Some((unescape(&rest[..=end]).ok()?, end + 1)));
-        let length = match decoded {
-            Some((value, length)) => {
-                text.push_str(&value);
-                length
-            }
-            None => {
-                text.push('&');
-                1
-            }
-        };
-        rest = &rest[length..];
-    }
-    text.push_str(rest);
 }
 
 /// Read and parse the FSM from an XML file
@@ -2229,6 +2230,112 @@ mod tests {
                 &format!("_event.data == '{}'", value),
             );
         }
+    }
+
+    /// The names of the elements can have a namespace prefix, also if they contain text.
+    #[test]
+    fn elements_can_have_a_prefix() {
+        let document = "<scxml datamodel='DATAMODEL'>
+            <datamodel><data id='v'>'a'</data><data id='w'/><data id='x'/></datamodel>
+            <script>w = v + '&lt;'</script>
+            <state id='s0'>
+              <onentry>
+                <assign location='x'>a &lt; b</assign>
+                <send event='e'><content>text</content></send>
+              </onentry>
+              <transition event='e' cond=\"w + x == 'a&lt;a &lt; b' &amp;&amp; _event.data == 'text'\" target='s1'/>
+              <transition event='*' target='fail'/>
+            </state>
+            <state id='s1'>
+              <invoke type='scxml'><content>
+                <scxml datamodel='DATAMODEL'><script>v = 1</script><final id='f'>
+                  <donedata><content>done</content></donedata></final></scxml>
+              </content></invoke>
+              <transition event='done.invoke' cond=\"_event.data == 'done'\" target='pass'/>
+              <transition event='*' target='fail'/>
+            </state>
+            <final id='pass'/><final id='fail'/></scxml>";
+        for datamodel in [
+            #[cfg(feature = "RfsmExpressionModel")]
+            "rfsm-expression",
+            #[cfg(feature = "ECMAScriptModel")]
+            "ecmascript",
+        ] {
+            let document = document.replace("DATAMODEL", datamodel);
+            assert_passes(document.clone());
+            // All elements
+            assert_passes(
+                document
+                    .replace("</", "\u{0}")
+                    .replace('<', "<s:")
+                    .replace('\u{0}', "</s:"),
+            );
+            // Only some of the elements
+            assert_passes(document.replace("script>", "s:script>"));
+        }
+    }
+
+    /// Elements of other namespaces are ignored with their content.
+    #[test]
+    fn foreign_elements_are_ignored() {
+        let document = "<s:scxml datamodel='DATAMODEL'
+              xmlns:s='http://www.w3.org/2005/07/scxml' xmlns:x='http://x.org'>
+            <x:state id='x0'><s:state id='x1'/><state id='x2'/></x:state>
+            <x:state id='x3'/>
+            <x:include href='missing.xml'/>
+            <x:script>illegal (</x:script>
+            <s:state id='s0'>
+              <y:final id='s1' xmlns:y='http://y.org'><y:final/><onentry/></y:final>
+              <s:onentry>
+                <x:raise event='foreign'/>
+                <x:if cond='true'><s:raise event='foreign'/></x:if>
+                <s:raise event='e'/>
+              </s:onentry>
+              <x:transition target='fail'/>
+              <s:transition event='e' target='s1'><x:raise event='foreign'/></s:transition>
+              <s:transition event='*' target='fail'/>
+            </s:state>
+            <!-- The prefix has another meaning inside this element only -->
+            <other xmlns:s='http://x.org'><s:state id='s1'><s:transition target='fail'/></s:state>
+            </other>
+            <s:state id='s1' xmlns:x='http://www.w3.org/2005/07/scxml'>
+              <x:transition target='pass'/>
+            </s:state>
+            <s:final id='pass'/><s:final id='fail'/></s:scxml>";
+        for datamodel in [
+            #[cfg(feature = "RfsmExpressionModel")]
+            "rfsm-expression",
+            #[cfg(feature = "ECMAScriptModel")]
+            "ecmascript",
+        ] {
+            assert_passes(document.replace("DATAMODEL", datamodel));
+        }
+
+        // Without a namespace all elements are SCXML.
+        assert_passes("<scxml><x:final id='pass'/></scxml>".to_string());
+
+        for document in [
+            "<x:scxml xmlns:x='http://x.org'><final id='pass'/></x:scxml>",
+            "<scxml xmlns:x='http://x.org'><x:a><x:b></x:a><final id='pass'/></scxml>",
+        ] {
+            assert!(crate::scxml_reader::parse_from_xml(document.to_string()).is_err());
+        }
+    }
+
+    /// The include element belongs to the namespace of XInclude.
+    #[test]
+    fn include_can_have_a_prefix() {
+        let dir = std::env::temp_dir().join(format!("rufsm_prefix_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("part.xml"), "<final id='pass'/>").unwrap();
+        let result = crate::scxml_reader::parse_from_xml_with_includes(
+            "<scxml xmlns:xi='http://www.w3.org/2001/XInclude'>
+               <xi:include href='part.xml' parse='text'/></scxml>"
+                .to_string(),
+            std::slice::from_ref(&dir),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.unwrap().statesNames.contains_key("pass"));
     }
 
     #[test]

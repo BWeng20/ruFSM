@@ -326,7 +326,7 @@ impl Log {
             // There is no value to log.
             return Ok(label.to_string());
         }
-        let value = datamodel.execute_expression(&self.expression)?;
+        let value = datamodel.execute_log_expression(&self.expression)?;
         let value = value.lock().unwrap().to_string();
         if label.is_empty() {
             Ok(value)
@@ -850,7 +850,19 @@ mod tests {
         /// * wrongError - The error was raised, but doesn't match the condition.
         /// * tooManyErrors - More than one error was raised.
         fn check(content: &str, invoke: &str, error: &str, cond: &str, expected: &str) {
-            for datamodel in DATAMODELS {
+            check_with(DATAMODELS, content, invoke, error, cond, expected);
+        }
+
+        /// The same as "check" for the specified datamodels.
+        fn check_with(
+            datamodels: &[&str],
+            content: &str,
+            invoke: &str,
+            error: &str,
+            cond: &str,
+            expected: &str,
+        ) {
+            for datamodel in datamodels {
                 let xml = format!(
                     r##"<scxml initial="s0" datamodel="{datamodel}">
   <datamodel><data id="v" expr="1"/></datamodel>
@@ -921,6 +933,129 @@ mod tests {
                 "<cancel sendidexpr='nope'/>",
             ] {
                 check(content, "", "error.execution", "true", "aborted");
+            }
+        }
+
+        #[test]
+        fn null_datamodel_executes_content() {
+            // Without the attribute the null datamodel is used.
+            for datamodel in ["", r#"datamodel="null""#] {
+                let xml = format!(
+                    r##"<scxml initial="s0" {datamodel}>
+  <state id="s0">
+    <onentry>
+      <log label="Entered"/><log label="State" expr="'s0'"/>
+      <if cond="In('s1')"><raise event="fail"/>
+      <elseif cond="In('s0')"/><raise event="raised"/>
+      <else/><raise event="fail"/></if>
+    </onentry>
+    <onexit><raise event="exited"/></onexit>
+    <transition event="raised" target="s1"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <state id="s1">
+    <transition event="exited" target="s2"><raise event="moved"/></transition>
+    <transition event="*" target="fail"/>
+  </state>
+  <state id="s2">
+    <transition event="moved" target="s3"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <state id="s3">
+    <onentry>
+      <send event="fail" id="canceled" delay="20ms"/>
+      <send event="delayed" delay="100ms"/>
+      <cancel sendid="canceled"/>
+    </onentry>
+    <transition event="delayed" target="s4"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <state id="s4">
+    <invoke><content><scxml initial="c" {datamodel}>
+      <final id="c"><onentry><send target="#_parent" event="fromChild"/></onentry></final>
+    </scxml></content></invoke>
+    <transition event="fromChild" target="pass"/>
+    <transition event="*" target="fail"/>
+  </state>
+  <final id="pass"/><final id="fail"/>
+</scxml>"##
+                );
+                let fsm = scxml_reader::parse_from_xml(xml).unwrap();
+                assert!(
+                    run_test_manual(
+                        "null_datamodel_executes_content",
+                        &HashMap::new(),
+                        fsm,
+                        &Vec::new(),
+                        #[cfg(feature = "Trace")]
+                        TraceMode::STATES,
+                        5000,
+                        &vec!["pass".to_string()],
+                    ),
+                    "'{}' shall execute the content",
+                    datamodel
+                );
+            }
+        }
+
+        #[test]
+        fn null_datamodel_reports_unsupported_content() {
+            for content in [
+                "<script>v = 1</script>",
+                "<assign location='v' expr='1'/>",
+                "<foreach array='[1]' item='i'><raise event='end'/></foreach>",
+                "<cancel sendidexpr='1'/>",
+                "<send eventexpr='1'/>",
+                "<send event='e' delayexpr='1'/>",
+                "<send event='e' namelist='v'/>",
+                "<send event='e' idlocation='v'/>",
+            ] {
+                check_with(&["null"], content, "", "error.execution", "", "aborted");
+            }
+            for content in [
+                // Only "In" is supported. The condition is handled as "false".
+                "<if cond='true'><raise event='end'/></if>",
+                // Only the parameter is ignored.
+                "<send event='e'><param name='p' expr='1'/></send>",
+                "<send event='e'><param name='p' location='v'/></send>",
+            ] {
+                check_with(&["null"], content, "", "error.execution", "", "continued");
+            }
+        }
+
+        #[test]
+        fn null_datamodel_supports_only_a_single_in() {
+            for (cond, state) in [
+                // Active and inactive states
+                ("In('invoking')", "aborted"),
+                (" In( invoking ) ", "aborted"),
+                ("In('s0')", "noError"),
+            ] {
+                let content = format!(
+                    r#"<onentry><if cond="{cond}"><raise event="error.execution"/>
+                    <else/><raise event="inactive"/></if></onentry>"#
+                );
+                check_with(&["null"], "", &content, "error.execution", "", state);
+            }
+            for cond in [
+                "In('invoking') and In('s0')",
+                "In('invoking') and In('invoking')",
+                "In('invoking') || In('s0')",
+                "In('invoking') == false",
+                "In('invoking') In('invoking')",
+                "In('invoking'))",
+                "In('invoking')'",
+                "not In('s0')",
+                "In('invoking'",
+                "In('unknown')",
+            ] {
+                // The condition is handled as "false".
+                for content in [
+                    format!(r#"<transition cond="{cond}" target="noError"/>"#),
+                    format!(r#"<onentry><if cond="{cond}"><raise event="active"/></if></onentry>"#),
+                ] {
+                    check_with(&["null"], "", &content, "error.execution", "", "aborted");
+                }
             }
         }
 

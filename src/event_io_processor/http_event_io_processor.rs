@@ -23,7 +23,7 @@ use rocket::{post, Build, Rocket, Shutdown};
 use rocket::{route, Request, Response};
 use rocket::{routes, Config};
 use serde_json::Value;
-use ureq::ErrorKind;
+use url::Url;
 
 use crate::common::{debug, error, info, ArgOption};
 use crate::datamodel::{Data, GlobalDataArc, BASIC_HTTP_EVENT_PROCESSOR};
@@ -588,12 +588,25 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
             return false;
         }
 
-        let mut agent = ureq::builder();
-        if let Some(timeout) = self.timeout {
-            // The time to connect has a separate limit with a default of 30 seconds.
-            agent = agent.timeout_connect(timeout).timeout(timeout);
-        }
-        let mut request = agent.build().post(target);
+        // Normalizes the address, for example spaces are encoded.
+        let url = match Url::parse(target) {
+            Ok(url) => url,
+            Err(err) => {
+                error!("Failed to send to {}. {}", target, err);
+                global
+                    .lock()
+                    .unwrap()
+                    .enqueue_internal(Event::error_execution(&event.sendid, &event.invoke_id));
+                return false;
+            }
+        };
+
+        let agent: ureq::Agent = ureq::config::Config::builder()
+            .timeout_global(self.timeout)
+            .proxy(None)
+            .build()
+            .into();
+        let mut request = agent.post(url.as_str());
         let r = if let Some(content) = &event.content {
             if !event.name.is_empty() {
                 request = request.query(SCXML_EVENT_NAME, event.name.as_str());
@@ -604,9 +617,7 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
             } else {
                 "text/plain; charset=utf-8"
             };
-            request
-                .set("Content-Type", content_type)
-                .send_string(body.as_str())
+            request.content_type(content_type).send(body.as_str())
         } else {
             let mut data = Vec::new();
             if !event.name.is_empty() {
@@ -617,20 +628,15 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
                     data.push((e.name.as_str(), serialize_data(&e.value).0));
                 }
             }
-            // TODO: no other way to convert?
-            let form_data: Vec<(&str, &str)> = data
-                .iter()
-                .map(|(name, value)| (*name, value.as_str()))
-                .collect();
-            request.send_form(form_data.as_slice())
+            request.send_form(data)
         };
 
         match r {
             Ok(_) => true,
             Err(err) => {
                 error!("Failed to send to {}. {}", target, err);
-                let error_event = match err.kind() {
-                    ErrorKind::InvalidUrl | ErrorKind::UnknownScheme => {
+                let error_event = match err {
+                    ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
                         Event::error_execution(&event.sendid, &event.invoke_id)
                     }
                     // Not reachable or the receiver rejected the event
@@ -801,7 +807,7 @@ mod tests {
                 "my event",
                 None,
                 Some("{ \"k\" : 1 }"),
-                "post /?_scxmleventname=my+event ",
+                "post /?_scxmleventname=my%20event ",
                 text,
                 "{ \"k\" : 1 }",
             ),
@@ -826,6 +832,23 @@ mod tests {
                 header
             );
             assert_eq!(sent_body, body);
+        }
+    }
+
+    #[test]
+    fn target_address_is_normalized() {
+        for (path, request_line) in [
+            ("", "post / "),
+            ("a b", "post /a%20b "),
+            ("\u{e4}?x=\u{e4} 1", "post /%c3%a4?x=%c3%a4%201 "),
+            ("a%20b?x=a+b", "post /a%20b?x=a+b "),
+        ] {
+            let (uri, receiver) = start_server("200 OK");
+            let target = format!("{}{}", uri, path);
+            let event = Event::new_simple("test");
+            assert!(new_processor().send(&new_global_data(), &target, event));
+            let (header, _) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(header.starts_with(request_line), "{}", header);
         }
     }
 
