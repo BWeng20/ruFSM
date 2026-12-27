@@ -98,4 +98,4 @@ or depending on your OS, `set RUST_LOG=debug`.
 
 For automated tests the binary `test` can be used. The schema for the configuration files is _[schema/test_specification_schema.json](schema/test_specification_schema.json)_.
 
-For a practical application of automated testing see how the W3C tests are applied: [test/w3c/README.md](test/w3c/README.md).
+For a practical application of automated testing see how the W3C tests are applied: [tests/w3c/README.md](tests/w3c/README.md).

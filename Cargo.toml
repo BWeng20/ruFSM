@@ -10,7 +10,7 @@ repository = "https://github.com/BWeng20/ruFSM"
 publish = true
 edition = "2021"
 default-run = "fsm"
-exclude = ["/examples", "/schema", ".*", "/doc", "/test", "!/test/w3c/README.md", "!/test/w3c/REPORT.MD"]
+exclude = ["/examples", "/schema", ".*", "/doc", "/tests/w3c", "!/tests/w3c/README.md", "!/tests/w3c/REPORT.MD"]
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.

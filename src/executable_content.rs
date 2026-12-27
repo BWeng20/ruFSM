@@ -1119,7 +1119,7 @@ mod tests {
                 "<invoke typeexpr='nope'/>",
                 "<invoke type='scxml'><content expr='nope'/></invoke>",
                 // Unsupported type
-                "<invoke type='unknown-type' src='file:test/simple.scxml'/>",
+                "<invoke type='unknown-type' src='file:tests/data/simple.scxml'/>",
                 "<invoke typeexpr='\"unknown-type\"'/>",
                 // Nothing to invoke
                 "<invoke type='scxml'/>",

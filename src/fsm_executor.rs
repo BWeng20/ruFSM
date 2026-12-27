@@ -453,7 +453,7 @@ mod tests {
     fn unsupported_files_are_reported() {
         let mut executor = FsmExecutor::new_without_io_processor();
         let result = executor.execute(
-            "test/simple.unknown",
+            "tests/data/simple.unknown",
             ActionWrapper::new(),
             #[cfg(feature = "Trace")]
             TraceMode::NONE,

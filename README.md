@@ -153,7 +153,7 @@ repository start page.
 
 More complex tests are done by test scripts that executes SCXML-files provided by the W3C.</br>
 Currently, the project passed all 160 of the mandatory automated tests from the W3C test-suite.
-For the detailed test process see [Test Readme](test/w3c/README.md) and for the results [Test Report](test/w3c/REPORT.MD).
+For the detailed test process see [Test Readme](tests/w3c/README.md) and for the results [Test Report](tests/w3c/REPORT.MD).
 
 ## To-Dos:
 

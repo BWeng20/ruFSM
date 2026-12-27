@@ -2429,7 +2429,7 @@ mod tests {
     fn script_with_src_should_load_file() {
         let r = crate::scxml_reader::parse_from_xml(
             "<scxml initial='Main'><state id='Main'>\
-    <transition><script src='test/script.js'></script></transition></state></scxml>"
+    <transition><script src='tests/data/script.js'></script></transition></state></scxml>"
                 .to_string(),
         );
         assert!(r.is_ok());
@@ -2578,7 +2578,9 @@ mod tests {
     /// Absolute paths without drive letter.
     #[test]
     fn paths_with_root_are_absolute() {
-        let file = std::env::current_dir().unwrap().join("test/simple.scxml");
+        let file = std::env::current_dir()
+            .unwrap()
+            .join("tests/data/simple.scxml");
         // Without the drive on Windows.
         let path: std::path::PathBuf = file
             .components()
@@ -2590,13 +2592,13 @@ mod tests {
             assert_eq!(r.err(), None, "{}", path);
         }
         // Older lookups are still possible: relative to the current file or the include paths.
-        for path in ["/test/simple.scxml", "file:/test/simple.scxml"] {
+        for path in ["/tests/data/simple.scxml", "file:/tests/data/simple.scxml"] {
             let r = crate::scxml_reader::parse_from_url(path.to_string(), &[]);
             assert_eq!(r.err(), None, "{}", path);
         }
         let r = crate::scxml_reader::parse_from_url(
             "file:///simple.scxml".to_string(),
-            &[std::path::PathBuf::from("test")],
+            &[std::path::PathBuf::from("tests/data")],
         );
         assert_eq!(r.err(), None);
 
@@ -2753,7 +2755,7 @@ mod tests {
     #[test]
     fn xinclude_should_read() {
         let _r = crate::scxml_reader::parse_from_xml(
-            "<scxml><state><include href='test/include.scxml' parse='text'/></state></scxml>"
+            "<scxml><state><include href='tests/data/include.scxml' parse='text'/></state></scxml>"
                 .to_string(),
         );
     }
