@@ -1,0 +1,36 @@
+<scxml xmlns="http://www.w3.org/2005/07/scxml" version="1.0" name="light" datamodel="ecmascript" initial="off">
+  <datamodel>
+    <data id="cars" expr="0"/>
+  </datamodel>
+  <script>
+    const DELAY = '2s';
+    let rounds = 0;
+  </script>
+
+  <state id="off">
+    <transition event="switch" target="on"/>
+  </state>
+
+  <state id="on" initial="red">
+    <transition event="switch" target="off"/>
+    <transition event="car">
+      <assign location="cars" expr="cars + 1"/>
+    </transition>
+
+    <state id="red">
+      <onentry><send id="t1" event="time.red" delayexpr="DELAY"/></onentry>
+      <transition event="time.red" target="green"/>
+      <onexit><cancel sendid="t1"/></onexit>
+    </state>
+    <state id="green">
+      <onentry><send id="t2" event="time.green" delayexpr="DELAY"/></onentry>
+      <transition event="time.green" target="yellow"/>
+      <onexit><cancel sendid="t2"/></onexit>
+    </state>
+    <state id="yellow">
+      <onentry><send id="t3" event="time.yellow" delay="700ms"/></onentry>
+      <transition event="time.yellow" target="red"><script>rounds++;</script></transition>
+      <onexit><cancel sendid="t3"/></onexit>
+    </state>
+  </state>
+</scxml>

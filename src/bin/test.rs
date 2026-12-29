@@ -14,7 +14,9 @@ use rufsm::scxml_reader::INCLUDE_PATH_ARGUMENT_OPTION;
 use rufsm::test::load_json_config;
 #[cfg(feature = "yaml-config")]
 use rufsm::test::load_yaml_config;
-use rufsm::test::{abort_test, load_fsm, run_test, TestSpecification, TestUseCase};
+use rufsm::test::{
+    abort_test, load_fsm, run_test, TestSpecification, TestUseCase, WITHOUT_THREADS_OPTION,
+};
 #[cfg(feature = "Trace")]
 use rufsm::tracer::{TraceMode, TRACE_ARGUMENT_OPTION};
 
@@ -37,6 +39,7 @@ async fn main() {
         &TRACE_ARGUMENT_OPTION,
         #[cfg(feature = "xml")]
         &INCLUDE_PATH_ARGUMENT_OPTION,
+        &WITHOUT_THREADS_OPTION,
     ]);
 
     #[cfg(feature = "Trace")]
@@ -129,6 +132,7 @@ async fn main() {
                 #[cfg(feature = "Trace")]
                 trace_mode: trace,
                 include_paths: include_paths.clone(),
+                without_threads: named_opt.contains_key(WITHOUT_THREADS_OPTION.name),
             };
             run_test(uc);
         }

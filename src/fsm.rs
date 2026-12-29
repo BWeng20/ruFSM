@@ -9,18 +9,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
-use std::ops::DerefMut;
 use std::slice::Iter;
 use std::str::FromStr;
 use std::string::ToString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use std::{fmt, thread};
 
 use lazy_static::lazy_static;
-use timer::Guard;
 
 use crate::actions::{Action, ActionWrapper};
 #[cfg(feature = "Debug")]
@@ -36,8 +35,9 @@ use crate::datamodel::expression_engine::{
 };
 use crate::datamodel::{
     create_data_arc, Data, DataArc, DataStore, Datamodel, DatamodelFactory, GlobalDataArc,
-    NullDatamodelFactory, NULL_DATAMODEL, NULL_DATAMODEL_LC, SCXML_INVOKE_TYPE,
-    SCXML_INVOKE_TYPE_SHORT, SESSION_ID_VARIABLE_NAME, SESSION_NAME_VARIABLE_NAME,
+    NullDatamodelFactory, NULL_DATAMODEL, NULL_DATAMODEL_LC, SCXML_EVENT_PROCESSOR,
+    SCXML_INVOKE_TYPE, SCXML_INVOKE_TYPE_SHORT, SESSION_ID_VARIABLE_NAME,
+    SESSION_NAME_VARIABLE_NAME,
 };
 use crate::event_io_processor::scxml_event_io_processor::{
     SCXML_EVENT_PROCESSOR_SHORT_TYPE, SCXML_TARGET_SESSION_ID_PREFIX,
@@ -47,6 +47,7 @@ use crate::executable_content::ExecutableContent;
 use crate::fsm::BindingType::{Early, Late};
 use crate::fsm_executor::{ExecutorStateArc, FsmExecutor, RunId};
 use crate::source_file::SourceFile;
+use crate::timers::{Guard, Timers};
 #[cfg(feature = "Trace")]
 use crate::tracer::create_tracer;
 #[cfg(feature = "Trace")]
@@ -71,9 +72,19 @@ macro_rules! get_global_s {
 /// Platform specific event to cancel the current session.
 pub const EVENT_CANCEL_SESSION: &str = "error.platform.cancel";
 
+/// Maximal number of transitions a session can execute before other sessions of the same
+/// [host](crate::host_loop::HostLoop) get their turn.
+const MAX_MICROSTEPS_OF_TURN: u32 = 100;
+
 /// Platform specific signal to a session that waits for an external event, see [GlobalData::wake_up].\
 /// Not visible for the document.
 pub const EVENT_WAKE_UP: &str = "error.platform.wakeup";
+
+/// Returns true for events that control a session. Other programs must not send them.\
+/// All other names are legal, as W3C permits applications to use names that start with "error.platform".
+pub fn is_platform_signal(event_name: &str) -> bool {
+    [EVENT_CANCEL_SESSION, EVENT_WAKE_UP].contains(&event_name)
+}
 
 /// W3C: Indicates that an error internal to the execution of the document has occurred.
 pub const EVENT_ERROR_EXECUTION: &str = "error.execution";
@@ -145,7 +156,7 @@ pub fn start_fsm_with_data(
 }
 
 pub fn start_fsm_with_data_and_finish_mode(
-    mut sm: Box<Fsm>,
+    sm: Box<Fsm>,
     actions: ActionWrapper,
     mut executor: Box<FsmExecutor>,
     data: &[ParamPair],
@@ -158,7 +169,6 @@ pub fn start_fsm_with_data_and_finish_mode(
 
     executor.source_file = sm.source_file.clone();
 
-    let data_copy = data.to_vec();
     let session_id: SessionId = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut session = ScxmlSession::new_without_join_handle(
         session_id,
@@ -182,7 +192,7 @@ pub fn start_fsm_with_data_and_finish_mode(
     }
 
     session.run_id = executor.run_id();
-    let (options, error_limit) = {
+    let (options, error_limit, host_loop) = {
         let mut execute_state = executor.state.lock().unwrap();
 
         if executor.run.as_ref().is_some_and(|run| run.is_stopped()) {
@@ -193,6 +203,7 @@ pub fn start_fsm_with_data_and_finish_mode(
         (
             execute_state.datamodel_options.clone(),
             execute_state.error_limit,
+            execute_state.host_loop.clone(),
         )
     };
 
@@ -209,72 +220,178 @@ pub fn start_fsm_with_data_and_finish_mode(
             let pg = p.lock().unwrap();
             for t in pg.get_types() {
                 gc.io_processors.insert(t.to_string(), p.clone());
+                if *t == SCXML_EVENT_PROCESSOR {
+                    gc.location = pg.get_location(session_id);
+                }
             }
         }
         #[cfg(feature = "Trace")]
         {
             let control = SessionControl::new(sender.clone(), session.cancel_requested.clone());
-            gc.tracer.session_started(session_id, &sm, &control);
+            gc.tracer
+                .session_started(session_id, &sm, &control, session.run_id);
             gc.control = Some(control);
         }
     }
 
-    let executor_state = executor.state.clone();
-    let thread = thread::Builder::new()
-        .name(format!(
-            "fsm_{}",
-            THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ))
-        .spawn(move || {
-            #[cfg(feature = "Debug")]
-            debug!("SM Session {} starting...", session_id);
-            #[cfg(feature = "Trace")]
-            let _session_end = SessionEndTrace {
-                session_id,
-                global_data: global_data.clone(),
-            };
-            let _removal = match finish_mode {
-                FinishMode::DISPOSE => Some(SessionRemoval {
-                    session_id,
-                    executor_state,
-                }),
-                FinishMode::KEEP => None,
-            };
-            {
-                let mut datamodel = create_datamodel(sm.datamodel.as_str(), global_data, &options);
-                {
-                    let mut global = get_global!(datamodel);
-                    global.externalQueue = externalQueue;
-                    global.session_id = session_id;
-                    global.caller_invoke_id =
-                        Option::map(sm.caller_invoke_id.as_ref(), |x| x.clone());
-                    global.parent_session_id = sm.parent_session_id;
-                    global.executor = Some(executor);
-
-                    // W3C:
-                    // If the value of a key ... matches the 'id' of a <data> element
-                    // in the top-level data model of the invoked session, the SCXML Processor
-                    // MUST use the value of the key as the initial value of the corresponding
-                    // <data> element.
-                    if !data_copy.is_empty() {
-                        let root_state = sm.get_state_by_id_mut(sm.pseudo_root);
-                        for val in data_copy {
-                            if root_state.data.get_mut(&val.name).is_some() {
-                                root_state
-                                    .data
-                                    .insert(val.name, create_data_arc(val.value.clone()));
-                            }
-                        }
-                    }
-                }
-                sm.interpret(datamodel.deref_mut());
-            }
-            #[cfg(feature = "Debug")]
-            debug!("SM finished");
-        });
-
-    let _ = session.thread.insert(thread.unwrap());
+    let start = SessionStart {
+        session_id,
+        sm,
+        executor,
+        global_data,
+        externalQueue,
+        options,
+        data: data.to_vec(),
+        finish_mode,
+    };
+    match host_loop {
+        Some(host_loop) => host_loop.lock().unwrap().push(start),
+        None => {
+            let thread = thread::Builder::new()
+                .name(format!(
+                    "fsm_{}",
+                    THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ))
+                .spawn(move || {
+                    let mut task = SessionTask::new(start);
+                    while task.execute_turn(true) != TurnResult::Finished {}
+                });
+            let _ = session.thread.insert(thread.unwrap());
+        }
+    }
     session
+}
+
+/// All data to start a session. A [SessionTask] can't be used here, as it has to be created by the
+/// thread that executes the session.
+#[allow(non_snake_case)]
+pub(crate) struct SessionStart {
+    session_id: SessionId,
+    sm: Box<Fsm>,
+    executor: Box<FsmExecutor>,
+    global_data: GlobalDataArc,
+    externalQueue: BlockingQueue<Box<Event>>,
+    options: HashMap<String, String>,
+    data: Vec<ParamPair>,
+    finish_mode: FinishMode,
+}
+
+/// A running session, either executed by an own thread or by a [host](crate::host_loop::HostLoop).\
+/// If dropped, the session is removed, also after a panic.
+pub(crate) struct SessionTask {
+    // The fields are dropped in this order.
+    datamodel: Box<dyn Datamodel>,
+    _removal: Option<SessionRemoval>,
+    #[cfg(feature = "Trace")]
+    end_trace: SessionEndTrace,
+    sm: Box<Fsm>,
+    state: InterpreterState,
+}
+
+impl SessionTask {
+    pub(crate) fn new(start: SessionStart) -> SessionTask {
+        #[cfg(feature = "Debug")]
+        debug!("SM Session {} starting...", start.session_id);
+        let mut sm = start.sm;
+        let session_id = start.session_id;
+        #[cfg(feature = "Trace")]
+        let end_trace = SessionEndTrace {
+            session_id,
+            global_data: start.global_data.clone(),
+            has_failed: false,
+        };
+        let executor_state = start.executor.state.clone();
+        if executor_state.lock().unwrap().host_loop.is_some() {
+            sm.timers.set_driven_by_host();
+        }
+        let _removal = match start.finish_mode {
+            FinishMode::DISPOSE => Some(SessionRemoval {
+                session_id,
+                executor_state,
+            }),
+            FinishMode::KEEP => None,
+        };
+        let mut datamodel =
+            create_datamodel(sm.datamodel.as_str(), start.global_data, &start.options);
+        {
+            let mut global = get_global!(datamodel);
+            global.externalQueue = start.externalQueue;
+            global.session_id = session_id;
+            global.caller_invoke_id = sm.caller_invoke_id.clone();
+            global.parent_session_id = sm.parent_session_id;
+            global.executor = Some(start.executor);
+        }
+        // W3C:
+        // If the value of a key ... matches the 'id' of a <data> element
+        // in the top-level data model of the invoked session, the SCXML Processor
+        // MUST use the value of the key as the initial value of the corresponding
+        // <data> element.
+        if !start.data.is_empty() {
+            let root_state = sm.get_state_by_id_mut(sm.pseudo_root);
+            for val in start.data {
+                if root_state.data.get_mut(&val.name).is_some() {
+                    root_state
+                        .data
+                        .insert(val.name, create_data_arc(val.value.clone()));
+                }
+            }
+        }
+        SessionTask {
+            datamodel,
+            _removal,
+            #[cfg(feature = "Trace")]
+            end_trace,
+            sm,
+            state: InterpreterState::default(),
+        }
+    }
+
+    /// See [Fsm::execute_turn].
+    pub(crate) fn execute_turn(&mut self, may_wait: bool) -> TurnResult {
+        self.sm
+            .execute_turn(self.datamodel.as_mut(), &mut self.state, may_wait)
+    }
+
+    pub(crate) fn timers(&self) -> &Timers {
+        &self.sm.timers
+    }
+
+    /// Has to be called if a panic was caught.
+    pub(crate) fn set_failed(&mut self) {
+        #[cfg(feature = "Trace")]
+        {
+            self.end_trace.has_failed = true;
+        }
+    }
+}
+
+/// Result of a [turn](Fsm::execute_turn) of a session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TurnResult {
+    /// Nothing was done, the session waits for an external event.
+    Idle,
+    /// The session possibly has something else to do.
+    Active,
+    Finished,
+}
+
+/// State of the interpreter between two [turns](Fsm::execute_turn).
+#[derive(Default)]
+struct InterpreterState {
+    is_started: bool,
+    /// The macrostep is complete, all invokes are started.
+    waits_for_event: bool,
+    /// Received events that are not handled yet.
+    waiting_events: VecDeque<Box<Event>>,
+}
+
+/// Result of [next_external_event](Fsm::next_external_event).
+enum NextEvent {
+    External(Box<Event>),
+    /// There are new events in the internal queue, they have to be handled before.
+    Internal,
+    /// Only if the interpreter doesn't wait.
+    None,
 }
 
 /// Removes the session from the executor if dropped, so also if the session was aborted by a panic.
@@ -294,6 +411,8 @@ impl Drop for SessionRemoval {
 struct SessionEndTrace {
     session_id: SessionId,
     global_data: GlobalDataArc,
+    /// Only needed if the panic was caught.
+    has_failed: bool,
 }
 
 #[cfg(feature = "Trace")]
@@ -303,7 +422,7 @@ impl Drop for SessionEndTrace {
         let global = self.global_data.lock().unwrap_or_else(|e| e.into_inner());
         global
             .tracer
-            .session_ended(self.session_id, thread::panicking());
+            .session_ended(self.session_id, self.has_failed || thread::panicking());
     }
 }
 
@@ -1205,6 +1324,9 @@ pub struct GlobalData {
     /// Stores any delayed send (with a "sendid"), Key: sendid
     pub delayed_send: HashMap<String, Guard>,
     pub io_processors: HashMap<String, Arc<Mutex<Box<dyn EventIOProcessor>>>>,
+    /// The address of this session, the origin of all events that are sent by the SCXML Event I/O
+    /// Processor.
+    location: String,
 
     pub data: DataStore,
 
@@ -1251,6 +1373,7 @@ impl GlobalData {
             environment: HashMap::new(),
             delayed_send: HashMap::new(),
             io_processors: HashMap::new(),
+            location: String::new(),
             data: DataStore::new(),
             #[cfg(feature = "Trace")]
             tracer: create_tracer(),
@@ -1308,10 +1431,8 @@ impl GlobalData {
         if self.error_count == 0 {
             return;
         }
-        let is_from_outside = external_event.is_some_and(|event| {
-            let own_location = format!("{}{}", SCXML_TARGET_SESSION_ID_PREFIX, self.session_id);
-            event.origin.as_ref() != Some(&own_location)
-        });
+        let is_from_outside =
+            external_event.is_some_and(|event| event.origin.as_ref() != Some(&self.location));
         if is_from_outside || self.error_count <= u64::from(self.error_limit) {
             self.error_count = 0;
         }
@@ -1456,7 +1577,8 @@ pub struct Fsm {
     pub caller_invoke_id: Option<InvokeId>,
     pub parent_session_id: Option<SessionId>,
 
-    pub timer: timer::Timer,
+    /// Delayed events.
+    pub timers: Timers,
 
     pub generate_id_count: u32,
 }
@@ -1529,7 +1651,7 @@ impl Fsm {
             binding: BindingType::Early,
             statesNames: StateNameMap::new(),
             executableContent: Vec::new(),
-            timer: timer::Timer::new(),
+            timers: Timers::new(),
             generate_id_count: 0,
         }
     }
@@ -1658,9 +1780,43 @@ impl Fsm {
     ///     enterStates([doc.initial.transition])
     ///     mainEventLoop()
     /// ```
+    /// #Actual implementation:
+    /// Blocks until the session has ended. The steps are done by
+    /// [execute_turn](Self::execute_turn).
     pub fn interpret(&mut self, datamodel: &mut dyn Datamodel) {
+        let mut state = InterpreterState::default();
+        while self.execute_turn(datamodel, &mut state, true) != TurnResult::Finished {}
+    }
+
+    /// Executes the next part of [interpret](Self::interpret).\
+    /// may_wait - If true, the method waits for events and returns only if the session has ended.
+    /// Otherwise it returns at the latest after one external event and after a limited number of
+    /// transitions.
+    fn execute_turn(
+        &mut self,
+        datamodel: &mut dyn Datamodel,
+        state: &mut InterpreterState,
+        may_wait: bool,
+    ) -> TurnResult {
+        if !state.is_started {
+            #[cfg(feature = "Trace_Method")]
+            self.trace_enter_method(datamodel, "interpret", &[]);
+            self.start_interpreter(datamodel);
+            #[cfg(feature = "Trace_Method")]
+            self.trace_enter_method(datamodel, "mainEventLoop", &[]);
+            state.is_started = true;
+        }
+        let result = self.mainEventLoop(datamodel, state, may_wait);
         #[cfg(feature = "Trace_Method")]
-        self.trace_enter_method(datamodel, "interpret", &[]);
+        if result == TurnResult::Finished {
+            self.trace_exit_method(datamodel, "mainEventLoop", &[]);
+            self.trace_exit_method(datamodel, "interpret", &[]);
+        }
+        result
+    }
+
+    /// The part of [interpret](Self::interpret) before the main loop.
+    fn start_interpreter(&mut self, datamodel: &mut dyn Datamodel) {
         if !self.valid(datamodel) {
             self.failWithError(datamodel);
             return;
@@ -1702,9 +1858,6 @@ impl Fsm {
             inital_states.push(itid);
         }
         self.enterStates(datamodel, &inital_states);
-        self.mainEventLoop(datamodel);
-        #[cfg(feature = "Trace_Method")]
-        self.trace_exit_method(datamodel, "interpret", &[]);
     }
 
     /// Checks that all states that are used by transitions and by "initial" are declared.\
@@ -1868,10 +2021,15 @@ impl Fsm {
     ///     exitInterpreter()
     /// ```
     #[allow(non_snake_case)]
-    fn mainEventLoop(&mut self, datamodel: &mut dyn Datamodel) {
-        #[cfg(feature = "Trace_Method")]
-        self.trace_enter_method(datamodel, "mainEventLoop", &[]);
-
+    /// #Actual implementation:
+    /// Without "may_wait" the loop is left where it would wait, and continues there with the next
+    /// call. See [execute_turn](Self::execute_turn).
+    fn mainEventLoop(
+        &mut self,
+        datamodel: &mut dyn Datamodel,
+        state: &mut InterpreterState,
+        may_wait: bool,
+    ) -> TurnResult {
         let caller_invoke_id = {
             match &self.caller_invoke_id {
                 None => "".to_string(),
@@ -1879,112 +2037,120 @@ impl Fsm {
             }
         };
 
-        // Received events that are not handled yet.
-        let mut waitingEvents = VecDeque::new();
+        let externalQueue_receiver = get_global!(datamodel).externalQueue.receiver.clone();
+        let mut microsteps = 0;
 
         while get_global!(datamodel).running {
-            let mut enabledTransitions;
-            let mut macrostepDone = false;
-            // Here we handle eventless transitions and transitions
-            // triggered by internal events until macrostep is complete
-            while get_global!(datamodel).running && !macrostepDone {
-                // Transitions without event are possibly an endless loop.
-                if get_global!(datamodel)
-                    .cancel_requested
-                    .load(Ordering::Relaxed)
-                {
-                    // The event is still in the queue.
-                    #[cfg(feature = "Trace_Event")]
-                    self.trace_event_external_received(
-                        datamodel,
-                        &Event::new_simple(EVENT_CANCEL_SESSION),
-                    );
-                    get_global!(datamodel).running = false;
-                    break;
-                }
-                enabledTransitions = self.selectEventlessTransitions(datamodel);
-                if enabledTransitions.isEmpty() {
-                    if get_global!(datamodel).internalQueue.isEmpty() {
-                        macrostepDone = true;
-                    } else {
-                        #[cfg(feature = "Trace_Method")]
-                        self.trace_enter_method(datamodel, "internalQueue.dequeue", &[]);
-
-                        let internalEvent = { get_global!(datamodel).internalQueue.dequeue() };
-                        #[cfg(feature = "Trace_Method")]
-                        self.trace_exit_method(datamodel, "internalQueue.dequeue", &[]);
+            // Otherwise the last macrostep is complete.
+            if !state.waits_for_event {
+                let mut macrostepDone = false;
+                // Here we handle eventless transitions and transitions
+                // triggered by internal events until macrostep is complete
+                while get_global!(datamodel).running && !macrostepDone {
+                    // Transitions without event are possibly an endless loop.
+                    if get_global!(datamodel)
+                        .cancel_requested
+                        .load(Ordering::Relaxed)
+                    {
+                        // The event is still in the queue.
                         #[cfg(feature = "Trace_Event")]
-                        self.trace_event_internal_received(datamodel, &internalEvent);
-                        // TODO: Optimize it, set event only once
-                        datamodel.set_event(&internalEvent);
-                        enabledTransitions = self.selectTransitions(datamodel, &internalEvent);
+                        self.trace_event_external_received(
+                            datamodel,
+                            &Event::new_simple(EVENT_CANCEL_SESSION),
+                        );
+                        get_global!(datamodel).running = false;
+                        break;
+                    }
+                    if !may_wait && microsteps >= MAX_MICROSTEPS_OF_TURN {
+                        return TurnResult::Active;
+                    }
+                    let mut enabledTransitions = self.selectEventlessTransitions(datamodel);
+                    if enabledTransitions.isEmpty() {
+                        if get_global!(datamodel).internalQueue.isEmpty() {
+                            macrostepDone = true;
+                        } else {
+                            #[cfg(feature = "Trace_Method")]
+                            self.trace_enter_method(datamodel, "internalQueue.dequeue", &[]);
+
+                            let internalEvent = { get_global!(datamodel).internalQueue.dequeue() };
+                            #[cfg(feature = "Trace_Method")]
+                            self.trace_exit_method(datamodel, "internalQueue.dequeue", &[]);
+                            #[cfg(feature = "Trace_Event")]
+                            self.trace_event_internal_received(datamodel, &internalEvent);
+                            // TODO: Optimize it, set event only once
+                            datamodel.set_event(&internalEvent);
+                            enabledTransitions = self.selectTransitions(datamodel, &internalEvent);
+                        }
+                    }
+                    if !enabledTransitions.isEmpty() {
+                        self.microstep(datamodel, &enabledTransitions.toList());
+                        microsteps += 1;
                     }
                 }
-                if !enabledTransitions.isEmpty() {
-                    self.microstep(datamodel, &enabledTransitions.toList())
+                // either we're in a final state, and we break out of the loop
+                if !get_global!(datamodel).running {
+                    break;
                 }
-            }
-            // either we're in a final state, and we break out of the loop
-            if !get_global!(datamodel).running {
-                break;
-            }
-            // or we've completed a macrostep, so we start a new macrostep by waiting for an external event
-            // Here we invoke whatever needs to be invoked. The implementation of 'invoke' is platform-specific
-            let sortedStatesToInvoke = get_global!(datamodel)
-                .statesToInvoke
-                .sort(&|s1, s2| self.state_entry_order(s1, s2));
-            for sid in sortedStatesToInvoke.iterator() {
-                let state = self.get_state_by_id(*sid);
-                for inv in state.invoke.sort(&Fsm::invoke_document_order).iterator() {
-                    self.invoke(datamodel, *sid, inv);
+                // or we've completed a macrostep, so we start a new macrostep by waiting for an external event
+                // Here we invoke whatever needs to be invoked. The implementation of 'invoke' is platform-specific
+                let sortedStatesToInvoke = get_global!(datamodel)
+                    .statesToInvoke
+                    .sort(&|s1, s2| self.state_entry_order(s1, s2));
+                for sid in sortedStatesToInvoke.iterator() {
+                    let state = self.get_state_by_id(*sid);
+                    for inv in state.invoke.sort(&Fsm::invoke_document_order).iterator() {
+                        self.invoke(datamodel, *sid, inv);
+                    }
                 }
-            }
-
-            let externalEvent;
-            {
-                let externalQueue_receiver = {
+                {
                     let mut global_lock = get_global!(datamodel);
-
-                    // let gdb = datamodel.global();
                     global_lock.statesToInvoke.clear();
                     // Invoking may have raised internal error events and we iterate to handle them
                     if !global_lock.internalQueue.isEmpty() {
                         continue;
                     }
                     global_lock.restart_error_count(None);
-                    global_lock.externalQueue.receiver.clone()
-                };
-
-                // W3C says:
-                //   A blocking wait for an external event.  Alternatively, if we have been invoked
-                //   our parent session also might cancel us.  The mechanism for this is platform specific,
-                //   but here we assume it’s a special event we receive
+                }
                 #[cfg(feature = "Trace_Method")]
                 self.trace_enter_method(datamodel, "externalQueue.dequeue", &[]);
-                let nextEvent = self.next_external_event(
-                    datamodel,
-                    &externalQueue_receiver,
-                    &mut waitingEvents,
-                    &caller_invoke_id,
-                );
-                #[cfg(feature = "Trace_Method")]
-                self.trace_exit_method(datamodel, "externalQueue.dequeue", &[]);
-                match nextEvent {
-                    Some(event) => externalEvent = event,
-                    // Check the internal queue again.
-                    None => continue,
+                state.waits_for_event = true;
+                if !may_wait {
+                    // The other sessions possibly have to react first.
+                    return TurnResult::Active;
                 }
-                #[cfg(feature = "Trace_Event")]
-                self.trace_event_external_received(datamodel, &externalEvent);
-                if self.isCancelEvent(&externalEvent) {
-                    get_global!(datamodel).running = false;
-                    continue;
-                }
+            }
 
-                if externalEvent.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
-                    if let Some(invoke_id) = &externalEvent.invoke_id {
-                        get_global!(datamodel).child_sessions.remove(invoke_id);
-                    }
+            // W3C says:
+            //   A blocking wait for an external event.  Alternatively, if we have been invoked
+            //   our parent session also might cancel us.  The mechanism for this is platform specific,
+            //   but here we assume it’s a special event we receive
+            let nextEvent = self.next_external_event(
+                datamodel,
+                &externalQueue_receiver,
+                &mut state.waiting_events,
+                &caller_invoke_id,
+                may_wait,
+            );
+            if let NextEvent::None = nextEvent {
+                return TurnResult::Idle;
+            }
+            state.waits_for_event = false;
+            #[cfg(feature = "Trace_Method")]
+            self.trace_exit_method(datamodel, "externalQueue.dequeue", &[]);
+            // Check the internal queue again if there is no external event.
+            let NextEvent::External(externalEvent) = nextEvent else {
+                continue;
+            };
+            #[cfg(feature = "Trace_Event")]
+            self.trace_event_external_received(datamodel, &externalEvent);
+            if self.isCancelEvent(&externalEvent) {
+                get_global!(datamodel).running = false;
+                continue;
+            }
+
+            if externalEvent.name.starts_with(EVENT_DONE_INVOKE_PREFIX) {
+                if let Some(invoke_id) = &externalEvent.invoke_id {
+                    get_global!(datamodel).child_sessions.remove(invoke_id);
                 }
             }
             let mut toFinalize: Vec<ExecutableContentId> = Vec::new();
@@ -2042,19 +2208,18 @@ impl Fsm {
                 }
             }
 
-            enabledTransitions = self.selectTransitions(datamodel, &externalEvent);
+            let enabledTransitions = self.selectTransitions(datamodel, &externalEvent);
             if !enabledTransitions.isEmpty() {
                 self.microstep(datamodel, &enabledTransitions.toList());
+                microsteps += 1;
             }
         }
         // End of outer while running loop.  If we get here, we have reached a top-level final state or have been cancelled
         self.exitInterpreter(datamodel);
-        #[cfg(feature = "Trace_Method")]
-        self.trace_exit_method(datamodel, "mainEventLoop", &[]);
+        TurnResult::Finished
     }
 
-    /// Waits for the next external event.\
-    /// Returns None if there are new events in the internal queue, they have to be handled before.\
+    /// Gets the next external event. Waits for it if "may_wait" is true.\
     /// As long as the session is paused, all events except "cancel" are moved to "waiting".
     fn next_external_event(
         &self,
@@ -2062,7 +2227,8 @@ impl Fsm {
         receiver: &Mutex<Receiver<Box<Event>>>,
         waiting: &mut VecDeque<Box<Event>>,
         caller_invoke_id: &InvokeId,
-    ) -> Option<Box<Event>> {
+        may_wait: bool,
+    ) -> NextEvent {
         #[cfg(feature = "Trace")]
         let control = get_global!(datamodel).control.clone();
         #[cfg(feature = "Trace")]
@@ -2084,16 +2250,27 @@ impl Fsm {
             // The internal queue is not empty if e.g. a delayed event was added by a timer.
             let has_internal_event = !get_global!(datamodel).internalQueue.isEmpty();
             if (has_internal_event || !waiting.is_empty()) && is_permitted() {
-                return if has_internal_event {
-                    None
-                } else {
-                    waiting.pop_front()
-                };
+                if has_internal_event {
+                    return NextEvent::Internal;
+                }
+                if let Some(event) = waiting.pop_front() {
+                    return NextEvent::External(event);
+                }
             }
-            let event = receiver.lock().unwrap().recv().unwrap();
+            let event = if may_wait {
+                receiver.lock().unwrap().recv().unwrap()
+            } else {
+                match receiver.lock().unwrap().try_recv() {
+                    Ok(event) => event,
+                    // The session owns a sender, so the queue is never disconnected.
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                        return NextEvent::None
+                    }
+                }
+            };
             if self.isCancelEvent(&event) {
                 // Only overtakes other events if the session is paused.
-                return Some(event);
+                return NextEvent::External(event);
             }
             if event.name.ne(EVENT_WAKE_UP) {
                 waiting.push_back(event);
@@ -3762,15 +3939,14 @@ impl Fsm {
         l
     }
 
-    pub fn schedule<F>(&self, delay_ms: i64, mut cb: F) -> Option<Guard>
+    /// Calls "cb" after the delay, or at once if there is none.
+    pub fn schedule<F>(&self, delay_ms: i64, cb: F) -> Option<Guard>
     where
-        F: 'static + FnMut() + Send,
+        F: 'static + FnOnce() + Send,
     {
         if delay_ms > 0 {
-            Some(
-                self.timer
-                    .schedule_with_delay(chrono::Duration::milliseconds(delay_ms), cb),
-            )
+            let delay = Duration::from_millis(delay_ms.unsigned_abs());
+            Some(self.timers.schedule(delay, cb))
         } else {
             cb();
             None
@@ -4192,6 +4368,20 @@ pub fn register_datamodel(name: &str, factory: Box<dyn DatamodelFactory>) {
         .insert(name.to_lowercase(), factory);
 }
 
+/// Returns an error if there is no such datamodel.
+pub fn check_datamodel(name: &str) -> Result<(), String> {
+    if datamodel_factories
+        .lock()
+        .unwrap()
+        .contains_key(&name.to_lowercase())
+    {
+        Ok(())
+    } else {
+        Err(format!("Unsupported datamodel '{}'", name))
+    }
+}
+
+/// Panics if there is no such datamodel, see [check_datamodel].
 pub fn create_datamodel(
     name: &str,
     global_data: GlobalDataArc,

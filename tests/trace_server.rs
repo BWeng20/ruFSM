@@ -6,6 +6,7 @@
 ))]
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use tokio_tungstenite::{client_async, WebSocketStream};
 use rufsm::actions::ActionWrapper;
 use rufsm::fsm::{Event, FinishMode, ScxmlSession};
 use rufsm::fsm_executor::FsmExecutor;
+use rufsm::fsm_server::FsmServer;
 use rufsm::tracer::trace_records::{RecordTracerFactory, TraceContent, TraceHistory};
 use rufsm::tracer::trace_server::{TraceServer, TraceServerOptions};
 use rufsm::tracer::{set_tracer_factory, TraceMode};
@@ -55,14 +57,36 @@ impl Client {
     }
 }
 
-/// The tracer factory is global, so there is only one server for sessions.
+/// The tracer factory is global, so all tests share the history. The number of connections to a
+/// server is limited, so there are several servers.
 fn session_server() -> &'static TraceServer {
-    static SERVER: OnceLock<TraceServer> = OnceLock::new();
-    SERVER.get_or_init(|| {
+    static SERVERS: OnceLock<Vec<TraceServer>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let servers = SERVERS.get_or_init(|| {
         let history = Arc::new(TraceHistory::new(10_000));
         set_tracer_factory(Box::new(RecordTracerFactory::new(history.clone())));
-        TraceServer::start(history, TraceServerOptions::local(0)).unwrap()
-    })
+        let options = TraceServerOptions::local(0);
+        (0..4)
+            .map(|_| {
+                TraceServer::start(history.clone(), options.clone(), Some(fsm_server())).unwrap()
+            })
+            .collect()
+    });
+    &servers[NEXT.fetch_add(1, Ordering::Relaxed) % servers.len()]
+}
+
+/// Shared by all tests, so each test needs its own package names.
+fn fsm_server() -> Arc<FsmServer> {
+    static SERVER: OnceLock<Arc<FsmServer>> = OnceLock::new();
+    let create = || {
+        let executor = FsmExecutor::new_without_io_processor();
+        Arc::new(FsmServer::new(
+            executor,
+            ActionWrapper::new(),
+            TraceMode::NONE,
+        ))
+    };
+    SERVER.get_or_init(create).clone()
 }
 
 fn start_session() -> ScxmlSession {
@@ -465,7 +489,7 @@ async fn session_continues_if_the_client_disconnects() {
 
 fn history_server(options: TraceServerOptions) -> (Arc<TraceHistory>, TraceServer) {
     let history = Arc::new(TraceHistory::new(1_000));
-    let server = TraceServer::start(history.clone(), options).unwrap();
+    let server = TraceServer::start(history.clone(), options, None).unwrap();
     (history, server)
 }
 
@@ -499,7 +523,7 @@ fn token_is_needed_for_other_computers() {
             token: token.map(str::to_string),
             allowed_origins: Vec::new(),
         };
-        assert!(TraceServer::start(Arc::new(TraceHistory::new(1)), options).is_err());
+        assert!(TraceServer::start(Arc::new(TraceHistory::new(1)), options, None).is_err());
     }
 }
 
@@ -560,5 +584,141 @@ async fn server_ends_if_dropped() {
     while TcpStream::connect(address).await.is_ok() {
         assert!(start.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn package(content: &str) -> String {
+    format!(
+        "<scxml xmlns='http://www.w3.org/2005/07/scxml' version='1.0' name='main' \
+         datamodel='rfsm-expression'>{}</scxml>",
+        content
+    )
+}
+
+/// Waits until all sessions of the run have the expected active states, in the order they were started.
+async fn wait_for_states(client: &mut Client, run: &Value, expected: Value) -> Vec<Value> {
+    let start = Instant::now();
+    loop {
+        let snapshot = client.request(json!({"request": "snapshot"})).await;
+        let sessions = snapshot["sessions"].as_array().unwrap().iter();
+        let sessions: Vec<Value> = sessions.filter(|s| s["run"] == *run).cloned().collect();
+        let states: Vec<&Value> = sessions.iter().map(|s| &s["activeStates"]).collect();
+        if json!(states) == expected {
+            return sessions;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{states:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn packages_can_be_uploaded_and_started() {
+    let mut client = Client::connect(session_server(), None).await.unwrap();
+    let main = |state: &str| {
+        package(&format!(
+            "<datamodel><data id='n' expr='1'/></datamodel>\
+             <state id='{state}'><invoke src='sub/child.scxml' id='c'/></state>"
+        ))
+    };
+    let child = package("<state id='child'/>");
+    let upload = |state: &str| {
+        json!({"id": 1, "request": "upload", "package": "p", "main": "main.scxml",
+            "files": {"main.scxml": main(state), "sub/child.scxml": child}})
+    };
+
+    // Nothing is stored if there is some error.
+    let mut incomplete = upload("one");
+    let files = incomplete["files"].as_object_mut().unwrap();
+    files.remove("sub/child.scxml");
+    let response = client.request(incomplete).await;
+    assert_eq!(response["type"], "error");
+    assert_eq!(
+        response["errors"].as_array().unwrap().len(),
+        1,
+        "{response}"
+    );
+    let response = client
+        .request(json!({"id": 2, "request": "start", "package": "p"}))
+        .await;
+    assert_eq!(
+        (&response["id"], &response["type"]),
+        (&json!(2), &json!("error"))
+    );
+
+    let uploaded =
+        |version: u32| json!({"id": 1, "type": "uploaded", "package": "p", "version": version});
+    assert_eq!(client.request(upload("one")).await, uploaded(1));
+    let first = client
+        .request(json!({"request": "start", "name": "bernd", "package": "p", "data": {"n": 5}}))
+        .await;
+    assert_eq!(
+        (&first["type"], &first["version"], &first["phase"]),
+        (&json!("run"), &json!(1), &json!("running"))
+    );
+    assert_eq!(first["name"], "bernd");
+    let same_name = json!({"request": "start", "name": "bernd", "package": "p"});
+    assert_eq!(client.request(same_name).await["type"], "error");
+    let sessions = wait_for_states(&mut client, &first["run"], json!([["one"], ["child"]])).await;
+    assert_eq!(sessions[0]["session"], first["session"]);
+    assert_eq!(sessions[1]["parent"], first["session"]);
+    let n = json!({"request": "evaluate", "session": first["session"], "expression": "n"});
+    assert_eq!(client.request(n).await["value"], 5);
+
+    assert_eq!(client.request(upload("two")).await, uploaded(2));
+    let packages = client.request(json!({"request": "packages"})).await;
+    let packages = packages["packages"].as_array().unwrap();
+    assert!(packages.contains(&json!({"name": "p", "version": 2})));
+    let restart = json!({"request": "restart", "run": first["run"]});
+    let second = client.request(restart.clone()).await;
+    assert_eq!(
+        (&second["type"], &second["version"]),
+        (&json!("run"), &json!(2))
+    );
+    wait_for_states(&mut client, &second["run"], json!([["two"], ["child"]])).await;
+    wait_for_states(&mut client, &first["run"], json!([[], []])).await;
+    // Is already restarted.
+    assert_eq!(client.request(restart).await["type"], "error");
+
+    // The run doesn't depend on the client.
+    drop(client);
+    let mut client = Client::connect(session_server(), None).await.unwrap();
+    let runs = client.request(json!({"request": "runs"})).await;
+    let phase = |run: &Value| {
+        let runs = runs["runs"].as_array().unwrap();
+        runs.iter().find(|r| r["run"] == *run).unwrap()["phase"].clone()
+    };
+    assert_eq!(
+        (phase(&first["run"]), phase(&second["run"])),
+        (json!("ended"), json!("running"))
+    );
+    let stop = json!({"request": "stop", "run": second["run"]});
+    assert_eq!(client.request(stop.clone()).await, json!({"type": "ok"}));
+    wait_for_states(&mut client, &second["run"], json!([[], []])).await;
+    assert_eq!(client.request(stop).await["type"], "error");
+}
+
+/// A client can send the next request without waiting for the response.
+#[tokio::test]
+async fn server_requests_are_handled_in_order() {
+    let mut client = Client::connect(session_server(), None).await.unwrap();
+    // Larger than a normal frame.
+    let content = package(&format!("<!--{}--><final id='f'/>", "x".repeat(2_000_000)));
+    for request in [
+        json!({"id": 1, "request": "upload", "package": "order", "main": "m", "files": {"m": content}}),
+        json!({"id": 2, "request": "start", "package": "order"}),
+        json!({"id": 3, "request": "start", "package": "order", "version": 2}),
+    ] {
+        client
+            .socket
+            .send(Message::text(request.to_string()))
+            .await
+            .unwrap();
+    }
+    for (id, content) in [(1, "uploaded"), (2, "run"), (3, "error")] {
+        let response = client.receive().await;
+        assert_eq!(
+            (&response["id"], &response["type"]),
+            (&json!(id), &json!(content))
+        );
     }
 }

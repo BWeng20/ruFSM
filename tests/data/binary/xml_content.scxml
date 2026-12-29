@@ -1,0 +1,25 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<s:scxml xmlns:s='http://www.w3.org/2005/07/scxml' xmlns:x="http://example.com/x?a=1&amp;b=2" xmlns:y='urn:"y"' version='1.0' datamodel='ecmascript'>
+  <?instruction ignored?>
+  <s:state id='s0'>
+    <s:onentry>
+      <s:script>
+        // Text with <!-- a comment -->, CDATA and references
+        var a = 1 &lt; 2 &amp;&amp; 3 &#x3E; 2;
+        <![CDATA[var b = "<b/>" + '&amp;';]]>
+      </s:script>
+      <s:log expr='"several
+	lines" + "&#10;"' label="&quot;&apos;&#9;"/>
+      <s:send event='xml'><s:content>
+        <!-- before --><x:a  y:n = '"1" &lt; 2' z="&#xA;&#13;
+	'">text ]]&gt; &amp; <![CDATA[<c>]]><!-- inside --><b></b><c><!-- only --></c><d />
+          <x:e xmlns:y="urn:other" y:f="1"><y:g/></x:e><h xmlns="urn:h"><i/><?instruction?></h><y:j x:k=""/></x:a>
+        tail
+      </s:content></s:send>
+      <s:send event="text"><s:content>1 &lt; 2 <?instruction?><!-- comment --> ü €</s:content></s:send>
+    </s:onentry>
+    <s:invoke><s:content><!-- comment --><scxml xmlns="http://www.w3.org/2005/07/scxml" version='1.0'><final id='f'/></scxml></s:content></s:invoke>
+    <s:transition event='done.invoke' target='end'/>
+  </s:state>
+  <s:final id='end'/>
+</s:scxml>

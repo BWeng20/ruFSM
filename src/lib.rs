@@ -6,6 +6,8 @@
 
 extern crate core;
 
+#[cfg(feature = "xml")]
+pub mod access_limits;
 pub mod executable_content;
 pub mod fsm;
 pub mod fsm_executor;
@@ -17,7 +19,9 @@ pub mod scxml_reader;
 #[cfg(feature = "serializer")]
 pub mod serializer;
 
+pub mod host_loop;
 pub mod source_file;
+pub mod timers;
 
 pub mod tracer;
 

@@ -3,12 +3,20 @@
 //! See [W3C:SCXML - SCXML Event I/O Processor](/doc/W3C_SCXML_2024_07_13/index.html#/#SCXMLEventProcessor).
 
 use std::fmt::Debug;
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use std::sync::Arc;
 
 #[cfg(feature = "Debug")]
 use crate::common::debug;
 use crate::common::error;
 use crate::datamodel::{GlobalDataArc, GlobalDataLock, SCXML_EVENT_PROCESSOR};
-use crate::event_io_processor::{EventIOProcessor, ExternalQueueContainer};
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use crate::event_io_processor::remote_events::{
+    RemoteAddress, RemoteEndpoint, RemoteServer, RemoteTarget,
+};
+use crate::event_io_processor::EventIOProcessor;
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use crate::fsm::is_platform_signal;
 use crate::fsm::{Event, EventType, SessionId, EVENT_CANCEL_SESSION};
 
 /// SCXML Processors specific target:\
@@ -37,7 +45,9 @@ pub const SCXML_EVENT_PROCESSOR_SHORT_TYPE: &str = "scxml";
 #[derive(Debug, Default)]
 pub struct ScxmlEventIOProcessor {
     pub location: String,
-    pub sessions: ExternalQueueContainer,
+    /// Used for the sessions of other programs.
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    endpoint: Option<Arc<dyn RemoteEndpoint>>,
 }
 
 impl ScxmlEventIOProcessor {
@@ -47,15 +57,90 @@ impl ScxmlEventIOProcessor {
 
         ScxmlEventIOProcessor {
             location: SCXML_TARGET_SESSION_ID_PREFIX.to_string(),
-            sessions: ExternalQueueContainer::new(),
+            #[cfg(feature = "WebSocketEventIOProcessor")]
+            endpoint: None,
         }
     }
 
+    /// Creates a processor that exchanges events also with other programs.
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    pub(crate) fn new_with_endpoint(endpoint: Arc<dyn RemoteEndpoint>) -> ScxmlEventIOProcessor {
+        let mut processor = Self::new();
+        processor.endpoint = Some(endpoint);
+        processor
+    }
+
+    /// Sends an event to an address like "ws://127.0.0.1:5600/light".
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    fn send_to_address(
+        &mut self,
+        endpoint: &dyn RemoteEndpoint,
+        global: &GlobalDataArc,
+        global_lock: &mut GlobalDataLock,
+        target: &str,
+        event: Event,
+    ) -> bool {
+        let address = RemoteAddress::parse(target).and_then(|address| {
+            if is_platform_signal(&event.name) {
+                Err(format!("The event '{}' is reserved", event.name))
+            } else {
+                Ok(address)
+            }
+        });
+        let address = match address {
+            Ok(address) => address,
+            Err(message) => {
+                error!("Can't send event. {}", message);
+                global_lock
+                    .enqueue_internal(Event::error_execution(&event.sendid, &event.invoke_id));
+                return false;
+            }
+        };
+        let result = if endpoint.is_local(&address) {
+            let session = match (&address.target, &global_lock.executor) {
+                (RemoteTarget::Session { session, .. }, _) => Ok(*session),
+                (RemoteTarget::Name(name), Some(executor)) => {
+                    let state = executor.state.lock().unwrap();
+                    state.session_by_name(name)
+                }
+                (_, None) => Err("Executor not available".to_string()),
+            };
+            match session {
+                // In contrast to "#_scxml_sessionid", all runs can be reached.
+                Ok(session) => return self.send_to_session(global_lock, session, event, true),
+                Err(message) => Err(message),
+            }
+        } else {
+            #[cfg(feature = "Trace_Event")]
+            global_lock
+                .tracer
+                .event_remote_sent(global_lock.session_id, target, &event);
+            #[cfg(feature = "xml")]
+            let check_server = |server: &RemoteServer| match &global_lock.executor {
+                Some(executor) => executor
+                    .access_limits()
+                    .check_event_target(&server.to_string()),
+                None => Ok(()),
+            };
+            #[cfg(not(feature = "xml"))]
+            let check_server = |_: &RemoteServer| Ok(());
+            endpoint.send(&address, &event, global, &check_server)
+        };
+        result
+            .map_err(|message| {
+                error!("Can't send to '{}'. {}", target, message);
+                global_lock.enqueue_internal(Event::error_communication(&event));
+            })
+            .is_ok()
+    }
+
+    /// all_runs - If false, only sessions of the same run are accessible.
     fn send_to_session(
         &mut self,
         global_data_lock: &mut GlobalDataLock,
         session_id: SessionId,
         event: Event,
+        all_runs: bool,
     ) -> bool {
         match &global_data_lock.executor {
             None => {
@@ -75,7 +160,7 @@ impl ScxmlEventIOProcessor {
                 }
                 // W3C: The set of SCXML sessions that are accessible to a given SCXML Processor is
                 // platform-dependent.
-                if !executor.is_accessible(session_id) {
+                if !all_runs && !executor.is_accessible(session_id) {
                     error!("Can't send to session {} of another run", session_id);
                     global_data_lock.enqueue_internal(Event::error_communication(&event));
                     return false;
@@ -106,6 +191,10 @@ const TYPES: &[&str] = &[SCXML_EVENT_PROCESSOR, SCXML_EVENT_PROCESSOR_SHORT_TYPE
 
 impl EventIOProcessor for ScxmlEventIOProcessor {
     fn get_location(&self, id: SessionId) -> String {
+        #[cfg(feature = "WebSocketEventIOProcessor")]
+        if let Some(endpoint) = &self.endpoint {
+            return endpoint.location(id);
+        }
         format!("{}{}", self.location, id)
     }
 
@@ -114,14 +203,11 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
         TYPES
     }
 
-    fn get_external_queues(&mut self) -> &mut ExternalQueueContainer {
-        &mut self.sessions
-    }
-
     fn get_copy(&self) -> Box<dyn EventIOProcessor> {
         let b = ScxmlEventIOProcessor {
             location: self.location.clone(),
-            sessions: self.sessions.clone(),
+            #[cfg(feature = "WebSocketEventIOProcessor")]
+            endpoint: self.endpoint.clone(),
         };
         Box::new(b)
     }
@@ -148,6 +234,13 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
         }
         // For SCXMLEventProcessor: Target is an SCXML session.
 
+        #[cfg(feature = "WebSocketEventIOProcessor")]
+        if RemoteAddress::is_remote(target) {
+            if let Some(endpoint) = self.endpoint.clone() {
+                return self.send_to_address(&*endpoint, global, &mut global_lock, target, event);
+            }
+        }
+
         match target {
             "" => {
                 global_lock.externalQueue.enqueue(Box::new(event));
@@ -159,7 +252,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                 true
             }
             SCXML_TARGET_PARENT => match global_lock.parent_session_id {
-                Some(sid) => self.send_to_session(&mut global_lock, sid, event),
+                Some(sid) => self.send_to_session(&mut global_lock, sid, event, false),
                 None => {
                     error!("Send target '{}': Session has no parent.", target);
                     global_lock.enqueue_internal(Event::error_communication(&event));
@@ -178,7 +271,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                         }
                         Some(session_id_s) => match session_id_s.parse::<SessionId>() {
                             Ok(session_id) => {
-                                self.send_to_session(&mut global_lock, session_id, event)
+                                self.send_to_session(&mut global_lock, session_id, event, false)
                             }
                             Err(_err) => {
                                 error!("Send target '{}' has wrong format.", target);
@@ -207,7 +300,7 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
                                 }
                                 Some(session) => session.session_id,
                             };
-                            self.send_to_session(&mut global_lock, session_id, event)
+                            self.send_to_session(&mut global_lock, session_id, event, false)
                         }
                     }
                 } else {
@@ -222,12 +315,14 @@ impl EventIOProcessor for ScxmlEventIOProcessor {
         }
     }
 
-    /// This processor doesn't really need a shutdown.
-    /// The implementation does nothing.
+    /// Closes the connections to other programs.
     fn shutdown(&mut self) {
         #[cfg(feature = "Debug")]
         debug!("Scxml Event IO Processor shutdown...");
-        self.sessions.shutdown();
+        #[cfg(feature = "WebSocketEventIOProcessor")]
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.shutdown();
+        }
     }
 }
 

@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn can_assign_members() {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let mut data_members = HashMap::new();
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn can_assign_variable() {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let rs = ExpressionParser::execute_str("a = 2", &mut ec.global_data.lock().unwrap());
@@ -774,7 +774,7 @@ mod tests {
     fn arrays_work() {
         init_logging();
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -824,7 +824,7 @@ mod tests {
     fn maps_work() {
         init_logging();
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
 
@@ -886,7 +886,7 @@ mod tests {
         let data_false = Ok(create_data_arc(Data::Boolean(false)));
 
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -922,7 +922,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-                #[cfg(feature = "Trace_Method")]
+                #[cfg(feature = "Trace")]
                 TraceMode::ALL,
             ));
             let context = &mut ec.global_data.lock().unwrap();
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn modulus_by_zero_is_an_error() {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
         init_logging();
 
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let rs = ExpressionParser::execute_str("1+1;2+2;3*3", &mut ec.global_data.lock().unwrap());
@@ -1021,7 +1021,7 @@ mod tests {
     #[test]
     fn sequence_stops_at_first_error() {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -1038,7 +1038,7 @@ mod tests {
     /// Executes the expressions, all of them have to fail or to result in Data::Error.
     fn assert_error_results(expressions: &[&str], expected_message: &str) {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -1061,7 +1061,7 @@ mod tests {
 
     fn assert_results(expressions: &[(&str, Data)]) {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();
@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn and_or_skip_right_side_if_result_is_known() {
         let ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let context = &mut ec.global_data.lock().unwrap();

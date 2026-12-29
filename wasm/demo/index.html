@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ruFsm in the browser</title>
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<header>
+  <h1>ruFsm in the browser</h1>
+  <p id="status" role="status">Loading...</p>
+</header>
+<main>
+  <section>
+    <h2><label for="source">SCXML</label></h2>
+    <textarea id="source" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="start" class="primary" disabled>Start</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+  </section>
+  <section>
+    <h2>Active states</h2>
+    <ul id="states" class="chips"></ul>
+    <h2>Events</h2>
+    <div id="events" class="chips"></div>
+    <form id="send" class="row">
+      <input id="event" placeholder="Event" aria-label="Event" required>
+      <input id="data" placeholder="Data as JSON" aria-label="Data as JSON">
+      <button>Send</button>
+    </form>
+    <form id="evaluate" class="row">
+      <input id="expression" placeholder="Expression, e.g. cars + rounds" aria-label="Expression" required>
+      <button>Evaluate</button>
+      <output id="result"></output>
+    </form>
+    <h2>Traces</h2>
+    <ol id="traces"></ol>
+    <h2>Trace client</h2>
+    <form id="connect" class="row">
+      <input id="url" value="ws://127.0.0.1:4712" aria-label="Address of the trace client" required>
+      <button>Connect</button>
+    </form>
+  </section>
+</main>
+<script type="module" src="demo.js"></script>
+</body>
+</html>

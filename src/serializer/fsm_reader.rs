@@ -2,11 +2,10 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "Debug_Serializer")]
 use crate::common::debug;
-use crate::common::info;
+use crate::common::{info, monotonic_time};
 use crate::datamodel::{Data, DataArc};
 use crate::executable_content;
 use crate::executable_content::{
@@ -44,25 +43,32 @@ where
     }
 
     pub fn read(&mut self) -> Result<Box<Fsm>, String> {
-        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let start = monotonic_time();
         let mut fsm = Fsm::new();
         let version = self.reader.read_string();
         if version.as_str() == FSM_SERIALIZER_VERSION {
             fsm.name = self.reader.read_string();
             fsm.datamodel = self.reader.read_string();
-            fsm.binding = BindingType::from_ordinal(self.reader.read_u8());
+            let binding = self.reader.read_u8();
+            self.verify_no_error()?;
+            fsm.binding = match binding {
+                1 | 2 => BindingType::from_ordinal(binding),
+                _ => return Err(format!("Unknown binding {}", binding)),
+            };
 
             let states_len = self.reader.read_usize();
             info!("states: {}", states_len);
             for _idx in 0..states_len {
                 let mut state = State::new("");
                 self.read_state(&mut state);
+                self.verify_no_error()?;
                 fsm.states.push(state);
             }
 
             let transitions_len = self.reader.read_usize();
             for _idx in 0..transitions_len {
                 let transition = self.read_transition();
+                self.verify_no_error()?;
                 fsm.transitions.insert(transition.id, transition);
             }
 
@@ -71,16 +77,28 @@ where
                 let content_len = self.reader.read_usize();
                 let mut content = Vec::new();
                 for _idx2 in 0..content_len {
-                    content.push(self.read_executable_content());
+                    content.push(self.read_executable_content()?);
                 }
                 fsm.executableContent.push(content);
             }
 
             fsm.pseudo_root = self.read_state_id_by_doc_id();
             fsm.script = self.read_executable_content_id();
-            fsm.check_state_references()?;
+            self.verify_no_error()?;
 
-            let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            // The ids are given in the order of the references, but are used as index.
+            fsm.states.sort_by_key(|state| (state.id == 0, state.id));
+            fsm.check_state_references()?;
+            for (idx, state) in fsm.states.iter().enumerate() {
+                if state.id as usize != idx + 1 {
+                    return Err(format!("State '{}' has an illegal id", state.name));
+                }
+            }
+            if self.doc_id_2_id.len() != fsm.states.len() {
+                return Err("Unknown states are used".to_string());
+            }
+
+            let end = monotonic_time();
             info!(
                 "'{}' (RFSM) loaded in {}ms",
                 fsm.name,
@@ -95,6 +113,14 @@ where
                 "Version mismatch: '{}' is not '{}' as expected",
                 version, FSM_SERIALIZER_VERSION
             ))
+        }
+    }
+
+    fn verify_no_error(&self) -> Result<(), String> {
+        if self.reader.has_error() {
+            Err("The content is illegal or incomplete".to_string())
+        } else {
+            Ok(())
         }
     }
 
@@ -332,10 +358,11 @@ where
         debug!("<<State");
     }
 
-    pub fn read_executable_content(&mut self) -> Box<dyn ExecutableContent> {
+    pub fn read_executable_content(&mut self) -> Result<Box<dyn ExecutableContent>, String> {
         let ec_type = self.reader.read_u8();
+        self.verify_no_error()?;
 
-        match ec_type {
+        let content = match ec_type {
             executable_content::TYPE_IF => self.read_executable_content_if(),
             executable_content::TYPE_EXPRESSION => self.read_executable_content_expression(),
             executable_content::TYPE_LOG => self.read_executable_content_log(),
@@ -344,10 +371,10 @@ where
             executable_content::TYPE_RAISE => self.read_executable_content_raise(),
             executable_content::TYPE_CANCEL => self.read_executable_content_cancel(),
             executable_content::TYPE_ASSIGN => self.read_executable_content_assign(),
-            ut => {
-                panic!("Unknown Executable Content: {}", ut)
-            }
-        }
+            _ => return Err(format!("Unknown executable content {}", ec_type)),
+        };
+        self.verify_no_error()?;
+        Ok(content)
     }
 
     pub fn read_executable_content_if(&mut self) -> Box<dyn ExecutableContent> {
@@ -483,6 +510,63 @@ mod tests {
 
     fn setup() -> TestEnvironment {
         setup_from(FSM_SRC)
+    }
+
+    /// States are referenced before they are read.
+    #[test]
+    fn nested_states_keep_their_ids() {
+        let environment = setup_from(
+            r###"<scxml initial="b2" datamodel="ecmascript">
+              <state id="a"><transition event="go" target="c"/></state>
+              <state id="b" initial="b2">
+                <state id="b1"/>
+                <state id="b2"><transition event="go" target="a"/></state>
+              </state>
+              <final id="c"/>
+            </scxml>"###,
+        );
+        let r = Box::new(DefaultProtocolReader::new(&environment.buffer[..]));
+        let fsm = FsmReader::new(r).read().unwrap();
+
+        let describe = |fsm: &Fsm| {
+            let name = |id: &StateId| match id {
+                0 => "".to_string(),
+                _ => fsm.get_state_by_id(*id).name.clone(),
+            };
+            let mut states: Vec<String> = fsm
+                .states
+                .iter()
+                .map(|state| {
+                    assert_eq!(fsm.get_state_by_id(state.id).name, state.name);
+                    let targets: Vec<String> = state
+                        .transitions
+                        .iterator()
+                        .chain([state.initial].iter().filter(|id| **id != 0))
+                        .flat_map(|id| fsm.transitions.get(id).unwrap().target.iter().map(name))
+                        .collect();
+                    let children: Vec<String> = state.states.iter().map(name).collect();
+                    format!(
+                        "{} in {}: {:?} {:?}",
+                        state.name,
+                        name(&state.parent),
+                        children,
+                        targets
+                    )
+                })
+                .collect();
+            states.sort();
+            states
+        };
+        assert_eq!(describe(&fsm), describe(&environment.fsm));
+    }
+
+    #[test]
+    fn incomplete_files_should_fail() {
+        let environment = setup();
+        for len in 0..environment.buffer.len() {
+            let r = Box::new(DefaultProtocolReader::new(&environment.buffer[..len]));
+            assert!(FsmReader::new(r).read().is_err(), "{} bytes", len);
+        }
     }
 
     /// Older versions of the SCXML reader accepted unknown states.

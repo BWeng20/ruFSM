@@ -1,6 +1,7 @@
 //! Default implementation of the write-protocol.\
 //! The format is independent of the platform byte-order
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use byteorder::WriteBytesExt;
@@ -8,18 +9,24 @@ use byteorder::WriteBytesExt;
 #[cfg(feature = "Debug_Serializer")]
 use crate::common::debug;
 use crate::common::error;
-use crate::datamodel::Data;
+use crate::datamodel::{Data, SourceId};
 use crate::serializer::default_protocol_definitions::*;
-use crate::serializer::protocol_writer::ProtocolWriter;
+use crate::serializer::protocol_writer::{sorted_entries, ProtocolWriter};
 
 pub struct DefaultProtocolWriter<W> {
     pub writer: W,
     ok: bool,
+    /// The ids of sources are replaced by numbers in the order they are written.
+    source_ids: HashMap<SourceId, SourceId>,
 }
 
 impl<W: Write> DefaultProtocolWriter<W> {
     pub fn new(writer: W) -> DefaultProtocolWriter<W> {
-        DefaultProtocolWriter { writer, ok: true }
+        DefaultProtocolWriter {
+            writer,
+            ok: true,
+            source_ids: HashMap::new(),
+        }
     }
 
     fn eval_result(&mut self, result: std::io::Result<()>) {
@@ -109,7 +116,7 @@ impl<W: Write> ProtocolWriter<W> for DefaultProtocolWriter<W> {
             Data::Map(val) => {
                 self.write_u8(6);
                 self.write_usize(val.len());
-                for (key, v) in val {
+                for (key, v) in sorted_entries(val) {
                     self.write_str(key.as_str());
                     self.write_data_arc(v);
                 }
@@ -121,7 +128,13 @@ impl<W: Write> ProtocolWriter<W> for DefaultProtocolWriter<W> {
             Data::Source(s) => {
                 self.write_u8(if s.is_text { 10 } else { 8 });
                 self.write_str(s.source.as_str());
-                self.write_usize(s.source_id);
+                // Id 0 is used for "none"
+                let next_id = self.source_ids.len() + 1;
+                let id = match s.source_id {
+                    0 => 0,
+                    id => *self.source_ids.entry(id).or_insert(next_id),
+                };
+                self.write_usize(id);
             }
             Data::None() => {
                 self.write_u8(9);

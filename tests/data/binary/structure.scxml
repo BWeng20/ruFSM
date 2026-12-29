@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Targets are used before their states are declared, blocks contain other blocks. -->
+<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Structure" version="1.0" datamodel="ecmascript" binding="late"
+       initial="work">
+  <datamodel>
+    <data id="z" expr="1"/>
+    <data id="list" expr="[1, 2, 3]"/>
+    <data id="a">a text</data>
+    <data id="Ä" expr="{x: 1}"/>
+    <data id="empty"/>
+  </datamodel>
+  <script>z = 2;</script>
+  <state id="wait">
+    <onentry><log label="wait"/></onentry>
+    <onentry/>
+    <transition event="go.* start" cond="z == 2" target="b2 c2"/>
+    <transition event="*" type="internal"><assign location="z" expr="3"/></transition>
+    <onexit><cancel sendid="timer"/><cancel sendidexpr="'other'"/></onexit>
+  </state>
+  <parallel id="work">
+    <datamodel><data id="local" expr="0"/></datamodel>
+    <onentry>
+      <foreach array="list" item="i" index="n">
+        <if cond="i == 1"><log expr="i"/><elseif cond="i == 2"/><raise event="two"/><else/>
+          <foreach array="[i]" item="k"><log expr="k"/></foreach></if>
+      </foreach>
+      <send id="timer" event="timeout" delay="1.5s" namelist="z a"><param name="p" expr="z"/><param name="l" location="a"/></send>
+      <send eventexpr="'x'" targetexpr="'#_internal'" typeexpr="'scxml'" delayexpr="'10ms'" idlocation="a"/>
+      <send event="content" target="#_internal" type="scxml"><content expr="z"/></send>
+      <send event="text" target="#_internal"><content>some text</content></send>
+    </onentry>
+    <transition event="done.state.work" target="end"/>
+    <history id="h" type="deep"><transition target="b1 c1"><log label="history"/></transition></history>
+    <state id="b">
+      <initial><transition target="b1"><log label="initial"/></transition></initial>
+      <history id="hb"><transition target="b2"/></history>
+      <state id="b1"><transition event="next" target="b2"/></state>
+      <state id="b2">
+        <invoke id="child" type="scxml" src="child.scxml" autoforward="true"><param name="v" expr="1"/>
+          <finalize><assign location="z" expr="_event.data"/></finalize></invoke>
+        <invoke typeexpr="'scxml'" srcexpr="'child.scxml'" idlocation="a" namelist="z"/>
+        <transition event="back" target="hb"/>
+      </state>
+    </state>
+    <state id="c" initial="c2"><state id="c1"/><state id="c2"><transition event="history" target="h"/></state></state>
+  </parallel>
+  <state id="outer"><state/><final id="inner"><donedata><content expr="z"/></donedata></final></state>
+  <final id="end"><donedata><param name="r" expr="z"/><param name="s" location="a"/></donedata></final>
+</scxml>

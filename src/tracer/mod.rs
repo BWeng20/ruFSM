@@ -4,7 +4,7 @@
 pub mod fsm_model;
 #[cfg(feature = "Trace")]
 pub mod session_control;
-#[cfg(feature = "Trace_Records")]
+#[cfg(all(feature = "Trace_Records", feature = "xml"))]
 pub mod trace_connection;
 #[cfg(feature = "Trace_Records")]
 pub mod trace_records;
@@ -25,11 +25,15 @@ use crate::common::ArgOption;
 use crate::fsm;
 use crate::fsm::{Event, Fsm, OrderedSet, SessionId, State, Transition};
 #[cfg(feature = "Trace")]
+use crate::fsm_executor::RunId;
+#[cfg(feature = "Trace")]
 use crate::tracer::session_control::SessionControl;
 
 /// Trace mode for FSM Tracer.
 #[derive(Debug, Clone, PartialEq, Copy, Hash, Eq)]
 pub enum TraceMode {
+    /// Method calls of the FSM runtime, only to debug the runtime itself. Needs the feature
+    /// "Trace_Method".
     METHODS,
     STATES,
     EVENTS,
@@ -131,9 +135,16 @@ pub trait Tracer: Send + Debug {
     }
 
     /// Called before the session is started.\
-    /// control - Can be used to control the session.
+    /// control - Can be used to control the session.\
+    /// run - Set if the session belongs to a run of a [FsmServer](crate::fsm_server::FsmServer).
     #[cfg(feature = "Trace")]
-    fn session_started(&self, session_id: SessionId, fsm: &Fsm, control: &SessionControl) {
+    fn session_started(
+        &self,
+        session_id: SessionId,
+        fsm: &Fsm,
+        control: &SessionControl,
+        _run: Option<RunId>,
+    ) {
         #[cfg(feature = "Trace_State")]
         if self.is_trace(TraceMode::STATES) {
             self.trace(
@@ -216,6 +227,18 @@ pub trait Tracer: Send + Debug {
                     what.name, what.invoke_id, to_session_id
                 )
                 .as_str(),
+            );
+        }
+    }
+
+    /// Called by FSM if an event is sent to a session of another program.\
+    /// target - The address of the session.
+    fn event_remote_sent(&self, from_session_id: SessionId, target: &str, what: &Event) {
+        #[cfg(feature = "Trace_Event")]
+        if self.is_trace(TraceMode::EVENTS) {
+            self.trace(
+                from_session_id,
+                format!("Send External Event: {} to {}", what.name, target).as_str(),
             );
         }
     }

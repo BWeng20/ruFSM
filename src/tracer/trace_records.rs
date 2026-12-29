@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::datamodel::data_to_json;
 use crate::fsm::{Event, Fsm, SessionId, State, Transition};
+use crate::fsm_executor::RunId;
 use crate::tracer::fsm_model::FsmModel;
 use crate::tracer::session_control::{EvaluationCallback, SessionControl};
 use crate::tracer::{DefaultTracerFactory, TraceMode, Tracer, TracerFactory};
@@ -46,6 +47,9 @@ pub enum TraceContent {
         parent: Option<SessionId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invoke_id: Option<String>,
+        /// Set if the session was started by a server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<RunId>,
     },
     /// Always the last record of a session.
     SessionEnded {
@@ -82,6 +86,12 @@ pub enum TraceContent {
     ExternalEventSent {
         event: TraceEvent,
         to: SessionId,
+    },
+    /// The event was sent to a session of another program.
+    RemoteEventSent {
+        event: TraceEvent,
+        /// The address of the session.
+        target: String,
     },
     ExternalEventReceived {
         event: TraceEvent,
@@ -155,6 +165,9 @@ pub struct SessionStatus {
     pub parent: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoke_id: Option<String>,
+    /// Set if the session was started by a server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
     pub phase: SessionPhase,
     /// Names of the active states in the order they were entered.
     pub active_states: Vec<String>,
@@ -236,14 +249,22 @@ impl TraceHistory {
     }
 
     /// Adds the start of a session.\
-    /// control - Used to control the session until it ends.
-    pub fn add_session(&self, session: SessionId, fsm: &Fsm, control: &SessionControl) {
+    /// control - Used to control the session until it ends.\
+    /// run - Set if the session belongs to a run of a [FsmServer](crate::fsm_server::FsmServer).
+    pub fn add_session(
+        &self,
+        session: SessionId,
+        fsm: &Fsm,
+        control: &SessionControl,
+        run: Option<RunId>,
+    ) {
         let status = SessionStatus {
             session,
             name: fsm.name.clone(),
             file: fsm.file.clone(),
             parent: fsm.parent_session_id,
             invoke_id: fsm.caller_invoke_id.clone(),
+            run,
             phase: SessionPhase::Running,
             active_states: Vec::new(),
         };
@@ -253,6 +274,7 @@ impl TraceHistory {
             datamodel: fsm.datamodel.clone(),
             parent: fsm.parent_session_id,
             invoke_id: fsm.caller_invoke_id.clone(),
+            run,
         };
         let model = Arc::new(FsmModel::new(fsm));
         let mut state = self.state.lock().unwrap();
@@ -489,9 +511,15 @@ impl Tracer for RecordTracer {
         self.inner.exit_method(session_id, what, arguments);
     }
 
-    fn session_started(&self, session_id: SessionId, fsm: &Fsm, control: &SessionControl) {
-        self.history.add_session(session_id, fsm, control);
-        self.inner.session_started(session_id, fsm, control);
+    fn session_started(
+        &self,
+        session_id: SessionId,
+        fsm: &Fsm,
+        control: &SessionControl,
+        run: Option<RunId>,
+    ) {
+        self.history.add_session(session_id, fsm, control, run);
+        self.inner.session_started(session_id, fsm, control, run);
     }
 
     fn session_ended(&self, session_id: SessionId, failed: bool) {
@@ -561,6 +589,15 @@ impl Tracer for RecordTracer {
         self.history.add(from_session_id, content);
         self.inner
             .event_external_sent(from_session_id, to_session_id, what);
+    }
+
+    fn event_remote_sent(&self, from_session_id: SessionId, target: &str, what: &Event) {
+        let content = TraceContent::RemoteEventSent {
+            event: what.into(),
+            target: target.to_string(),
+        };
+        self.history.add(from_session_id, content);
+        self.inner.event_remote_sent(from_session_id, target, what);
     }
 
     fn event_external_received(&mut self, session_id: SessionId, what: &Event) {
@@ -654,6 +691,16 @@ mod tests {
                 "event": {"name": "e", "eventType": "external", "data": {"p": 1}}})
         );
         assert_eq!(serde_json::from_value::<TraceRecord>(json).unwrap(), record);
+
+        let content = TraceContent::RemoteEventSent {
+            event: (&event).into(),
+            target: "ws://h:1/a".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&content).unwrap(),
+            serde_json::json!({"type": "remoteEventSent", "target": "ws://h:1/a",
+                "event": {"name": "e", "eventType": "external", "data": {"p": 1}}})
+        );
     }
 
     /// The session possibly holds a lock while it creates a trace.

@@ -1,7 +1,7 @@
 [package]
 name = "ruFsm"
-version = "1.0.0-alpha"
-description = "A SCXML (Harel Statecharts) Implememtation"
+version = "1.0.0"
+description = "A SCXML (Harel Statecharts) Implementation"
 license = "Unlicense"
 authors = ["Bernd Wengenroth"]
 keywords = ["Harel", "statechart", "SCXML", "statemachine" ]
@@ -10,7 +10,7 @@ repository = "https://github.com/BWeng20/ruFSM"
 publish = true
 edition = "2021"
 default-run = "fsm"
-exclude = ["/examples", "/schema", ".*", "/doc", "/tests/w3c", "!/tests/w3c/README.md", "!/tests/w3c/REPORT.MD"]
+exclude = ["/examples", "/schema", ".*", "/doc", "/wasm", "/tests/w3c", "!/tests/w3c/README.md", "!/tests/w3c/REPORT.MD"]
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.
@@ -37,10 +37,12 @@ name = "rufsm"
 path = "src/lib.rs"
 
 [features]
-default = [ "RfsmExpressionModel", "xml", "json-config", "Debug", "Trace_State", "Trace_Method", "Trace_Event", "Trace_Records", "ECMAScriptModel"]
+default = [ "RfsmExpressionModel", "xml", "json-config", "Trace_State", "Trace_Event", "Trace_Records", "ECMAScriptModel"]
 ECMAScriptModel = ["boa_engine", "boa_gc", "serde_json"]
 RfsmExpressionModel = ["ExpressionEngine", "serde_json"]
 BasicHttpEventIOProcessor = ["ureq", "url", "rocket", "serde_json"]
+# Exchanges events with sessions of other programs
+WebSocketEventIOProcessor = ["tokio-tungstenite", "futures-util", "tokio/net", "tokio/sync", "tokio/time", "serde", "serde_json", "serde/serde_derive", "hmac", "sha2", "getrandom", "socket2"]
 yaml-config = ["yaml-rust"]
 json-config = ["serde", "serde_json", "serde/serde_derive"]
 serializer = []
@@ -56,34 +58,45 @@ Trace = []
 Debug_Reader = []
 Debug_Serializer = []
 EnvLog = ["env_logger"]
+# Method calls of the FSM runtime, only to debug the runtime itself. Must not be part of other features.
 Trace_Method = [ "Trace" ]
 Trace_State = [ "Trace"  ]
 Trace_Event = [ "Trace"  ]
 # Structured traces for programs
 Trace_Records = [ "Trace_State", "Trace_Event", "serde", "serde_json", "serde/serde_derive" ]
 # WebSocket server for trace clients
-TraceServer = [ "Trace_Records", "tokio-tungstenite", "futures-util", "tokio/net", "tokio/sync", "tokio/time" ]
-Debug = [ "Trace_Event", "Trace_State", "Trace_Method" ]
+TraceServer = [ "Trace_Records", "xml", "tokio-tungstenite", "futures-util", "tokio/net", "tokio/sync", "tokio/time" ]
+Debug = [ "Trace_Event", "Trace_State" ]
 
 [dependencies]
 rocket = {  version="0.5", default-features=false, features = [], optional = true }
 log = "0.4"
-timer = "0.2"
 chrono = "0.4"
 lazy_static = "1.4"
 quick-xml = { version = "0.43", features = ["serialize"],  optional = true }
 boa_engine = { version = "0.22", default-features = false, optional = true }
 boa_gc = { version = "0.22", optional = true }
 env_logger = { version = "0.11", optional = true }
-ureq = { version = "3.6", optional = true }
 url =  { version = "2.5", optional = true }
-tokio = { version = "1.38", features = ["rt","macros", "rt-multi-thread" ] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
-futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
-serde_json = { version = "1.0.117", optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+serde_json = { version = "1.0.117", optional = true, features = ["float_roundtrip"] }
 yaml-rust = { version = "0.4.5", optional = true }
 serde = { version = "1.0", optional = true }
 byteorder = "1.5.0"
+
+# Not available in browsers
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.38", features = ["rt","macros", "rt-multi-thread" ] }
+ureq = { version = "3.6", optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+getrandom = { version = "0.4", optional = true }
+socket2 = { version = "0.6", optional = true }
+
+# For the clock of the browser
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
 
 [[example]]
 required-features = [ "EnvLog", "ECMAScriptModel", "xml", "serializer" ]

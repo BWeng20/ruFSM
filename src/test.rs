@@ -27,10 +27,11 @@ use serde::Deserialize;
 use yaml_rust::YamlLoader;
 
 use crate::actions::ActionWrapper;
-use crate::common::{error, info, warn};
+use crate::common::{error, info, warn, ArgOption};
 use crate::fsm;
 use crate::fsm::{Event, FinishMode, Fsm};
 use crate::fsm_executor::FsmExecutor;
+use crate::host_loop::HostLoop;
 #[cfg(feature = "xml")]
 use crate::scxml_reader;
 #[cfg(feature = "serializer")]
@@ -74,6 +75,8 @@ pub struct TestUseCase {
     #[cfg(feature = "Trace")]
     pub trace_mode: TraceMode,
     pub include_paths: Vec<PathBuf>,
+    /// See [WITHOUT_THREADS_OPTION].
+    pub without_threads: bool,
 }
 
 #[allow(unused_variables)]
@@ -158,6 +161,13 @@ pub fn load_json_config(file_path: &str) -> TestSpecification {
     }
 }
 
+/// Executes the test without own threads for the sessions, see [HostLoop].
+pub static WITHOUT_THREADS_OPTION: ArgOption = ArgOption {
+    name: "withoutThreads",
+    required: false,
+    with_value: false,
+};
+
 pub fn run_test(test: TestUseCase) {
     if test.fsm.is_none() {
         abort_test(format!("No FSM given in test '{}'", test.name))
@@ -181,7 +191,7 @@ pub fn run_test(test: TestUseCase) {
         options.insert(name.as_str(), value.clone());
     }
 
-    if !run_test_manual(
+    if !run_session(
         &test.name,
         &options,
         fsm,
@@ -190,6 +200,8 @@ pub fn run_test(test: TestUseCase) {
         test.trace_mode,
         timeout as u64,
         &final_expected_configuration,
+        |_sender| {},
+        test.without_threads,
     ) {
         process::exit(-1);
     } else {
@@ -223,13 +235,38 @@ pub fn run_test_manual(
 pub fn run_test_manual_with_send(
     test_name: &str,
     options: &HashMap<&str, String>,
-    #[cfg(feature = "Trace")] fsm: Box<Fsm>,
-    #[cfg(not(feature = "Trace"))] fsm: Box<Fsm>,
+    fsm: Box<Fsm>,
+    include_paths: &Vec<PathBuf>,
+    #[cfg(feature = "Trace")] trace_mode: TraceMode,
+    timeout: u64,
+    expected_final_configuration: &Vec<String>,
+    cb: impl FnMut(Sender<Box<Event>>),
+) -> bool {
+    run_session(
+        test_name,
+        options,
+        fsm,
+        include_paths,
+        #[cfg(feature = "Trace")]
+        trace_mode,
+        timeout,
+        expected_final_configuration,
+        cb,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session(
+    test_name: &str,
+    options: &HashMap<&str, String>,
+    fsm: Box<Fsm>,
     include_paths: &Vec<PathBuf>,
     #[cfg(feature = "Trace")] trace_mode: TraceMode,
     timeout: u64,
     expected_final_configuration: &Vec<String>,
     mut cb: impl FnMut(Sender<Box<Event>>),
+    without_threads: bool,
 ) -> bool {
     let mut executor = FsmExecutor::new_without_io_processor();
     executor.set_global_options_from_arguments(options);
@@ -238,6 +275,7 @@ pub fn run_test_manual_with_send(
     for ip in include_paths {
         executor.include_paths.push(ip.clone());
     }
+    let host = without_threads.then(|| HostLoop::new(&executor));
     let session = fsm::start_fsm_with_data_and_finish_mode(
         fsm,
         ActionWrapper::new(),
@@ -257,10 +295,22 @@ pub fn run_test_manual_with_send(
     cb(session.sender);
 
     info!("FSM started. Waiting to terminate...");
-    if session.thread.is_none() {
-        panic!("Internal error: session_thread not available")
+    if let Some(mut host) = host {
+        loop {
+            let next_call = host.run(Duration::from_millis(100));
+            if host.is_empty() {
+                break;
+            }
+            // Events from other programs can arrive at any time.
+            let pause = Duration::from_millis(1);
+            thread::sleep(next_call.map_or(pause, |time| time.min(pause)));
+        }
+    } else {
+        if session.thread.is_none() {
+            panic!("Internal error: session_thread not available")
+        }
+        let _ = session.thread.unwrap().join();
     }
-    let _ = session.thread.unwrap().join();
 
     if let Some(sender) = &watchdog_sender {
         // Inform watchdog

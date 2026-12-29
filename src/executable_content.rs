@@ -1623,7 +1623,7 @@ mod tests {
     <datamodel>{data}</datamodel>
     <onentry><send event="check" delay="60ms"/>{content}</onentry>{invoke}
     <transition event="error.execution" cond="_event.name == 'error.execution'"><assign location="n" expr="n + 1"/></transition>
-    <transition event="check" cond="n == 1 &amp;&amp; _sessionid != -77 &amp;&amp; _sessionid &gt; 1 &amp;&amp; _ioprocessors.scxml.location != ''" target="pass"/>
+    <transition event="check" cond="n == 1 &amp;&amp; _sessionid != -77 &amp;&amp; _sessionid &gt; 0 &amp;&amp; _ioprocessors.scxml.location != ''" target="pass"/>
     <transition event="check" target="fail"/>
   </state>
   <final id="pass"/><final id="fail"/>

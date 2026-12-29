@@ -10,6 +10,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "Trace")]
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 #[cfg(any(test, not(feature = "EnvLog")))]
 pub use std::{println as info, println as error, println as warn};
 
@@ -44,6 +45,29 @@ pub fn handle_trace(sender: &mut Sender<Box<Event>>, opt: &str, enable: bool) {
             eprintln!("Unknown trace option. Use one of:\n methods\n states\n events\n arguments\n results\n all\n");
         }
     }
+}
+
+/// Time since some fixed point in the past, only to be used for differences.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn monotonic_time() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// Time since some fixed point in the past, only to be used for differences.\
+/// "Instant" is not available in browsers. In contrast to "Date", this clock doesn't change with the
+/// system time.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn monotonic_time() -> Duration {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        /// Milliseconds since the start of the page or worker.
+        #[wasm_bindgen(js_namespace = performance, js_name = now)]
+        fn performance_now() -> f64;
+    }
+    Duration::try_from_secs_f64(performance_now() / 1000.0).unwrap_or_default()
 }
 
 /// Descriptor a program argument option
@@ -101,10 +125,16 @@ macro_rules! print_debug {
 
 /// Parse program arguments.
 pub fn get_arguments(arguments: &[&ArgOption]) -> (HashMap<&'static str, String>, Vec<String>) {
-    let mut final_args = Vec::<String>::new();
+    let args: Vec<String> = env::args().skip(1).collect();
+    parse_arguments(&args, arguments)
+}
 
-    let args: Vec<String> = env::args().collect();
-    let mut idx = 1;
+fn parse_arguments(
+    args: &[String],
+    arguments: &[&ArgOption],
+) -> (HashMap<&'static str, String>, Vec<String>) {
+    let mut final_args = Vec::<String>::new();
+    let mut idx = 0;
     let mut map = HashMap::new();
 
     // Don't use clap to parse arguments for now to reduce dependencies.
@@ -113,7 +143,15 @@ pub fn get_arguments(arguments: &[&ArgOption]) -> (HashMap<&'static str, String>
         idx += 1;
 
         if arg.starts_with('-') {
-            let sarg = arg.trim_start_matches('-');
+            let mut sarg = arg.trim_start_matches('-').to_string();
+            // After a "--" (e.g. "cargo run -- -trace:port 1"), PowerShell splits "-trace:port" into "-trace:" and "port".
+            if sarg.ends_with(':') && idx < args.len() {
+                let joined = format!("{}{}", sarg, args[idx]);
+                if arguments.iter().any(|opt| opt.name == joined) {
+                    sarg = joined;
+                    idx += 1;
+                }
+            }
             let mut match_found = false;
             for opt in arguments {
                 match_found = opt.name == sarg;
@@ -177,6 +215,8 @@ pub fn get_features() -> Vec<&'static str> {
         "ExpressionEngine",
         #[cfg(feature = "BasicHttpEventIOProcessor")]
         "BasicHttpEventIOProcessor",
+        #[cfg(feature = "WebSocketEventIOProcessor")]
+        "WebSocketEventIOProcessor",
         #[cfg(feature = "yaml-config")]
         "yaml-config",
         #[cfg(feature = "json-config")]
@@ -206,4 +246,53 @@ pub fn get_features() -> Vec<&'static str> {
         #[cfg(feature = "Debug")]
         "Debug",
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_arguments, ArgOption};
+
+    static PORT: ArgOption = ArgOption {
+        name: "trace:port",
+        required: false,
+        with_value: true,
+    };
+    static FLAG: ArgOption = ArgOption {
+        name: "trace",
+        required: false,
+        with_value: false,
+    };
+
+    fn parse(args: &[&str]) -> (Vec<(&'static str, String)>, Vec<String>) {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let (options, files) = parse_arguments(&args, &[&FLAG, &PORT]);
+        let mut options: Vec<(&'static str, String)> = options.into_iter().collect();
+        options.sort();
+        (options, files)
+    }
+
+    #[test]
+    fn options_split_by_the_shell_are_joined() {
+        let expected = (
+            vec![
+                ("trace", "".to_string()),
+                ("trace:port", "4711".to_string()),
+            ],
+            vec!["a.scxml".to_string()],
+        );
+        assert_eq!(
+            parse(&["-trace", "-trace:port", "4711", "a.scxml"]),
+            expected
+        );
+        assert_eq!(
+            parse(&["-trace", "-trace:", "port", "4711", "a.scxml"]),
+            expected
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Unknown option '-trace:'")]
+    fn unknown_options_are_not_joined() {
+        parse(&["-trace:", "other", "4711"]);
+    }
 }

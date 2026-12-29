@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::common::{info, warn, ArgOption};
+use crate::fsm_server::FsmServer;
 use crate::tracer::set_tracer_factory;
 use crate::tracer::trace_connection::TraceConnection;
 use crate::tracer::trace_records::{RecordTracerFactory, TraceHistory};
@@ -37,7 +38,8 @@ pub static TRACE_TOKEN_ARGUMENT: ArgOption = ArgOption {
 /// Number of traces that are kept for clients that connect later.
 const DEFAULT_HISTORY_SIZE: usize = 10_000;
 const MAX_CONNECTIONS: usize = 16;
-const MAX_REQUEST_SIZE: usize = 64 * 1024;
+/// Has to be large enough to upload packages.
+const MAX_REQUEST_SIZE: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -62,9 +64,11 @@ impl TraceServerOptions {
 }
 
 /// Starts a local server if [TRACE_PORT_ARGUMENT] is set. All sessions that are started later are
-/// traced.
+/// traced.\
+/// fsm_server - Used by the clients to upload and start packages.
 pub fn start_from_arguments(
     named_arguments: &HashMap<&'static str, String>,
+    fsm_server: Arc<FsmServer>,
 ) -> Result<Option<TraceServer>, String> {
     let Some(port) = named_arguments.get(TRACE_PORT_ARGUMENT.name) else {
         return match named_arguments.get(TRACE_TOKEN_ARGUMENT.name) {
@@ -84,7 +88,7 @@ pub fn start_from_arguments(
     let mut options = TraceServerOptions::local(port);
     options.token = named_arguments.get(TRACE_TOKEN_ARGUMENT.name).cloned();
     let history = Arc::new(TraceHistory::new(DEFAULT_HISTORY_SIZE));
-    let server = TraceServer::start(history.clone(), options)?;
+    let server = TraceServer::start(history.clone(), options, Some(fsm_server))?;
     set_tracer_factory(Box::new(RecordTracerFactory::new(history)));
     Ok(Some(server))
 }
@@ -92,6 +96,7 @@ pub fn start_from_arguments(
 struct Context {
     history: Arc<TraceHistory>,
     options: TraceServerOptions,
+    fsm_server: Option<Arc<FsmServer>>,
 }
 
 /// The server runs until it is dropped. It has its own thread, so it can be used from any program.
@@ -101,9 +106,11 @@ pub struct TraceServer {
 }
 
 impl TraceServer {
+    /// fsm_server - If set, clients can upload and start packages.
     pub fn start(
         history: Arc<TraceHistory>,
         options: TraceServerOptions,
+        fsm_server: Option<Arc<FsmServer>>,
     ) -> Result<TraceServer, String> {
         if options.token.as_ref().is_some_and(|t| t.is_empty()) {
             return Err("The token of the trace server must not be empty".to_string());
@@ -131,7 +138,11 @@ impl TraceServer {
         };
         runtime.spawn(accept_clients(
             listener,
-            Arc::new(Context { history, options }),
+            Arc::new(Context {
+                history,
+                options,
+                fsm_server,
+            }),
         ));
         info!("Trace server is listening on ws://{}", address);
         Ok(TraceServer {
@@ -215,8 +226,11 @@ where
     let (mut sink, mut requests) = socket?.split();
 
     let mut changes = context.history.changes();
-    let mut connection =
-        TraceConnection::new(context.history.clone(), context.options.token.clone());
+    let mut connection = TraceConnection::new(
+        context.history.clone(),
+        context.options.token.clone(),
+        context.fsm_server.clone(),
+    );
     sink.send(Message::text(connection.hello())).await?;
     loop {
         // Mark the changes as seen before the messages are read, so none can be missed.

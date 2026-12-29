@@ -1,15 +1,21 @@
 //! The protocol to monitor and control sessions, see doc/TraceProtocol.md.\
 //! Doesn't depend on the kind of transport and needs no threads.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::datamodel::{data_to_json, json_to_data, DataArc};
-use crate::fsm::{Event, SessionId};
+use crate::fsm::{Event, ParamPair, SessionId};
+use crate::fsm_executor::RunId;
+use crate::fsm_server::{FsmServer, PackageInfo, RunInfo};
+use crate::source_file::FsmPackage;
 use crate::tracer::fsm_model::FsmModel;
 use crate::tracer::trace_records::{SessionStatus, TraceHistory, TraceRecord};
 
@@ -68,6 +74,54 @@ enum RequestContent {
         session: SessionId,
         expression: String,
     },
+    /// Adds a new version of a package.
+    Upload {
+        package: String,
+        /// Name of the file with the FSM to start.
+        main: String,
+        /// Content of all files by name.
+        files: BTreeMap<String, String>,
+    },
+    Packages,
+    Runs,
+    Start {
+        /// Name of the started session, used in addresses.
+        #[serde(default)]
+        name: Option<String>,
+        package: String,
+        /// The newest version if missing.
+        #[serde(default)]
+        version: Option<u32>,
+        /// Initial values for the top-level data.
+        #[serde(default)]
+        data: Map<String, Value>,
+    },
+    Stop {
+        run: RunId,
+    },
+    /// Stops a run and starts the same package again.
+    Restart {
+        run: RunId,
+        #[serde(default)]
+        version: Option<u32>,
+        #[serde(default)]
+        data: Map<String, Value>,
+    },
+}
+
+impl RequestContent {
+    /// True if the [FsmServer] is needed.
+    fn is_server_request(&self) -> bool {
+        matches!(
+            self,
+            RequestContent::Upload { .. }
+                | RequestContent::Packages
+                | RequestContent::Runs
+                | RequestContent::Start { .. }
+                | RequestContent::Stop { .. }
+                | RequestContent::Restart { .. }
+        )
+    }
 }
 
 /// Used to answer requests that are not valid.
@@ -96,11 +150,28 @@ enum MessageContent<'a> {
         program: &'a str,
         version: &'a str,
         login_required: bool,
+        /// True if packages can be uploaded and started.
+        fsm_server: bool,
     },
     Ok,
     Error {
         message: String,
+        /// All errors of an uploaded package.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        errors: Vec<String>,
     },
+    Uploaded {
+        package: String,
+        version: u32,
+    },
+    Packages {
+        packages: Vec<PackageInfo>,
+    },
+    Runs {
+        runs: Vec<RunInfo>,
+    },
+    /// Response to a start or restart.
+    Run(RunInfo),
     Snapshot {
         /// The last trace that is considered.
         sequence: u64,
@@ -122,6 +193,13 @@ enum MessageContent<'a> {
 }
 
 impl MessageContent<'_> {
+    fn error(message: String) -> Self {
+        MessageContent::Error {
+            message,
+            errors: Vec::new(),
+        }
+    }
+
     fn into_json(self, id: Option<u64>) -> String {
         serde_json::to_string(&Message { id, content: self })
             .expect("Messages can always be converted")
@@ -138,8 +216,11 @@ pub struct TraceConnection {
     position: Option<u64>,
     /// Unique number, used as owner of paused sessions.
     client: u64,
-    /// Responses to finished evaluations.
-    results: Arc<Mutex<VecDeque<String>>>,
+    /// Responses that were not available immediately.
+    results: Results,
+    fsm_server: Option<Arc<FsmServer>>,
+    /// Requests for the thread that uses the [FsmServer]. The thread is started if needed.
+    server_requests: Option<Sender<(RequestContent, Option<u64>)>>,
 }
 
 static CLIENT_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -152,8 +233,13 @@ impl Drop for TraceConnection {
 }
 
 impl TraceConnection {
-    /// token - If set, the client has to log in with this token.
-    pub fn new(history: Arc<TraceHistory>, token: Option<String>) -> TraceConnection {
+    /// token - If set, the client has to log in with this token.\
+    /// fsm_server - Used to upload and start packages.
+    pub fn new(
+        history: Arc<TraceHistory>,
+        token: Option<String>,
+        fsm_server: Option<Arc<FsmServer>>,
+    ) -> TraceConnection {
         TraceConnection {
             history,
             logged_in: token.is_none(),
@@ -161,6 +247,8 @@ impl TraceConnection {
             position: None,
             client: CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed),
             results: Arc::default(),
+            fsm_server,
+            server_requests: None,
         }
     }
 
@@ -171,6 +259,7 @@ impl TraceConnection {
             program: env!("CARGO_PKG_NAME"),
             version: env!("CARGO_PKG_VERSION"),
             login_required: !self.logged_in,
+            fsm_server: self.fsm_server.is_some(),
         }
         .into_json(None)
     }
@@ -184,7 +273,7 @@ impl TraceConnection {
             Err(err) => {
                 let id = serde_json::from_str::<RequestId>(request).map_or(None, |r| r.id);
                 let message = format!("Illegal request: {}", err);
-                return Some(MessageContent::Error { message }.into_json(id));
+                return Some(MessageContent::error(message).into_json(id));
             }
         };
         match request.content {
@@ -194,7 +283,11 @@ impl TraceConnection {
             } if self.logged_in => self
                 .evaluate(session, expression, request.id)
                 .err()
-                .map(|message| MessageContent::Error { message }.into_json(request.id)),
+                .map(|message| MessageContent::error(message).into_json(request.id)),
+            content if self.logged_in && content.is_server_request() => self
+                .use_server(content, request.id)
+                .err()
+                .map(|message| MessageContent::error(message).into_json(request.id)),
             content => Some(self.respond(content, request.id)),
         }
     }
@@ -214,7 +307,7 @@ impl TraceConnection {
                 Ok(data) => MessageContent::Result {
                     value: data_to_json(&data.lock().unwrap(), false),
                 },
-                Err(message) => MessageContent::Error { message },
+                Err(message) => MessageContent::error(message),
             };
             results.lock().unwrap().push_back(content.into_json(id));
             if let Some(history) = history.upgrade() {
@@ -225,8 +318,51 @@ impl TraceConnection {
             .evaluate(session, expression, Box::new(callback))
     }
 
+    /// Reading documents and waiting for the end of a run needs some time. So a thread handles the
+    /// requests of this client one after the other and adds the responses to the
+    /// [results](TraceConnection::results).\
+    /// If the sessions have no own threads, there is none for the requests too. The caller has to use
+    /// [continue_restarts](FsmServer::continue_restarts) in this case.
+    fn use_server(&mut self, request: RequestContent, id: Option<u64>) -> Result<(), String> {
+        let server = self
+            .fsm_server
+            .as_ref()
+            .ok_or("This program can't start uploaded FSMs")?;
+        if server.is_host_driven() {
+            return use_server_without_thread(server, request, id, &self.results);
+        }
+        let requests = match &self.server_requests {
+            Some(requests) => requests,
+            None => {
+                let (sender, receiver) = channel::<(RequestContent, Option<u64>)>();
+                let server = server.clone();
+                let results = self.results.clone();
+                let history = Arc::downgrade(&self.history);
+                thread::Builder::new()
+                    .name("trace_requests".to_string())
+                    .spawn(move || {
+                        // Ends with the connection.
+                        for (request, id) in receiver {
+                            let handle =
+                                AssertUnwindSafe(|| handle_server_request(&server, request));
+                            let content = catch_unwind(handle).unwrap_or_else(|_| {
+                                MessageContent::error("Internal error".to_string())
+                            });
+                            results.lock().unwrap().push_back(content.into_json(id));
+                            if let Some(history) = history.upgrade() {
+                                history.notify();
+                            }
+                        }
+                    })
+                    .map_err(|err| err.to_string())?;
+                self.server_requests.insert(sender)
+            }
+        };
+        requests.send((request, id)).map_err(|err| err.to_string())
+    }
+
     fn respond(&mut self, content: RequestContent, id: Option<u64>) -> String {
-        let error = |message: String| MessageContent::Error { message }.into_json(id);
+        let error = |message: String| MessageContent::error(message).into_json(id);
         if let RequestContent::Login { token } = &content {
             self.logged_in = match &self.token {
                 None => true,
@@ -247,9 +383,6 @@ impl TraceConnection {
             Err(message) => error(message),
         };
         match content {
-            RequestContent::Login { .. } | RequestContent::Evaluate { .. } => {
-                unreachable!("Already handled")
-            }
             RequestContent::Snapshot => {
                 let (sequence, sessions) = self.history.snapshot();
                 MessageContent::Snapshot { sequence, sessions }.into_json(id)
@@ -294,10 +427,11 @@ impl TraceConnection {
             RequestContent::StepSession { session } => {
                 to_response(self.history.step_session(session))
             }
+            _ => unreachable!("Already handled"),
         }
     }
 
-    /// Returns the next result of an evaluation or the next message with traces. None if there are
+    /// Returns the next delayed response or the next message with traces. None if there are
     /// currently none to send.
     pub fn next_message(&mut self) -> Option<String> {
         let result = self.results.lock().unwrap().pop_front();
@@ -316,6 +450,83 @@ impl TraceConnection {
         };
         Some(content.into_json(None))
     }
+}
+
+/// Responses that are not sent yet.
+type Results = Arc<Mutex<VecDeque<String>>>;
+
+fn use_server_without_thread(
+    server: &FsmServer,
+    request: RequestContent,
+    id: Option<u64>,
+    results: &Results,
+) -> Result<(), String> {
+    if let RequestContent::Restart { run, version, data } = request {
+        let results = results.clone();
+        let callback = move |result: Result<RunInfo, String>| {
+            let content = result.map_or_else(MessageContent::error, MessageContent::Run);
+            results.lock().unwrap().push_back(content.into_json(id));
+        };
+        return server.begin_restart(run, version, create_parameters(data), Box::new(callback));
+    }
+    let content = handle_server_request(server, request);
+    results.lock().unwrap().push_back(content.into_json(id));
+    Ok(())
+}
+
+fn handle_server_request(server: &FsmServer, request: RequestContent) -> MessageContent<'static> {
+    let to_response = |result: Result<RunInfo, String>| {
+        result.map_or_else(MessageContent::error, MessageContent::Run)
+    };
+    match request {
+        RequestContent::Upload {
+            package,
+            main,
+            files,
+        } => {
+            let result = FsmPackage::new(&main, files)
+                .map_err(|message| vec![message])
+                .and_then(|content| server.upload(&package, content));
+            match result {
+                Ok(version) => MessageContent::Uploaded { package, version },
+                Err(errors) => MessageContent::Error {
+                    message: format!("Package '{}' was rejected", package),
+                    errors,
+                },
+            }
+        }
+        RequestContent::Packages => MessageContent::Packages {
+            packages: server.packages(),
+        },
+        RequestContent::Runs => MessageContent::Runs {
+            runs: server.runs(),
+        },
+        RequestContent::Start {
+            name,
+            package,
+            version,
+            data,
+        } => to_response(server.start_with_name(
+            name.as_deref(),
+            &package,
+            version,
+            &create_parameters(data),
+        )),
+        RequestContent::Stop { run } => match server.stop(run) {
+            Ok(()) => MessageContent::Ok,
+            Err(message) => MessageContent::error(message),
+        },
+        RequestContent::Restart { run, version, data } => {
+            to_response(server.restart(run, version, &create_parameters(data)))
+        }
+        _ => unreachable!("Not for the server"),
+    }
+}
+
+fn create_parameters(data: Map<String, Value>) -> Vec<ParamPair> {
+    data.into_iter()
+        .map(|(name, value)| ParamPair::new_moved(name, json_to_data(value, i64::MAX as u64)))
+        .collect()
 }
 
 fn create_event(name: &str, data: Option<Value>) -> Result<Event, String> {
@@ -350,7 +561,7 @@ mod tests {
             let state = format!("s{}", i + 1);
             history.add(1, TraceContent::StateEntered { state });
         }
-        TraceConnection::new(Arc::new(history), token.map(str::to_string))
+        TraceConnection::new(Arc::new(history), token.map(str::to_string), None)
     }
 
     fn handle(connection: &mut TraceConnection, request: Value) -> Value {
@@ -383,6 +594,9 @@ mod tests {
             json!({"id": 1, "request": "cancelSession", "session": 1}),
             json!({"id": 1, "request": "pauseSession", "session": 1}),
             json!({"id": 1, "request": "evaluate", "session": 1, "expression": "1"}),
+            json!({"id": 1, "request": "upload", "package": "p", "main": "m", "files": {}}),
+            json!({"id": 1, "request": "start", "package": "p"}),
+            json!({"id": 1, "request": "runs"}),
         ] {
             let response = json!({"id": 1, "type": "error", "message": "Login required"});
             assert_eq!(handle(&mut c, request), response);
@@ -447,6 +661,10 @@ mod tests {
             json!({"id": 7, "request": "stepSession", "session": 99}),
             json!({"id": 7, "request": "evaluate", "session": 99, "expression": "1"}),
             json!({"id": 7, "request": "unknown"}),
+            // There is no FSM server.
+            json!({"id": 7, "request": "packages"}),
+            json!({"id": 7, "request": "stop", "run": 1}),
+            json!({"id": 7, "request": "stop"}),
         ] {
             let response = handle(&mut c, request);
             assert_eq!(

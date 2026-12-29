@@ -1,8 +1,16 @@
 //! Low level protocol used to write the binary ruFsm format.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use crate::datamodel::{Data, DataArc};
+
+/// The entries of a map, sorted by the bytes of the key. The same map always creates the same file.
+pub(crate) fn sorted_entries(map: &HashMap<String, DataArc>) -> Vec<(&String, &DataArc)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by_key(|(key, _)| *key);
+    entries
+}
 
 /// Trait for writing binary data in some platform independent way.\
 /// The resulting data should be sharable with different systems (different OS, Byte-Order... whatever).

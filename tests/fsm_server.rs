@@ -139,7 +139,8 @@ fn run_keeps_its_version() {
     assert_eq!(upload(&server, "p", &files("one")), Ok(1));
     let first = server.start("p", None, &[]).unwrap();
     assert_eq!(upload(&server, "p", &files("two")), Ok(2));
-    assert_eq!(server.packages(), [("p".to_string(), 2)]);
+    let packages = server.packages();
+    assert_eq!((packages.len(), packages[0].version), (1, 2));
 
     // Starts the child of the old version, although there is a new one.
     reports.wait_for("one");

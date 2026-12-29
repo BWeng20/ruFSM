@@ -20,7 +20,7 @@ use crate::serializer::default_protocol_definitions::{
     FSM_PROTOCOL_FLAG_ON_ENTRY, FSM_PROTOCOL_FLAG_ON_EXIT, FSM_PROTOCOL_FLAG_STATES,
     FSM_SERIALIZER_VERSION,
 };
-use crate::serializer::protocol_writer::ProtocolWriter;
+use crate::serializer::protocol_writer::{sorted_entries, ProtocolWriter};
 
 fn get_executable_content_as<T: 'static>(
     ec: &dyn crate::executable_content::ExecutableContent,
@@ -36,6 +36,99 @@ where
 {
     pub writer: Box<dyn ProtocolWriter<W> + 'a>,
     pub id_2_doc_id: HashMap<StateId, DocumentId>,
+    ids: FileIds,
+}
+
+/// The ids used in the file. They depend only on the FSM, not on other documents that were read before or on the
+/// order inside hash-maps. javaFSM uses the same rules, so both projects create identical files.
+#[derive(Default)]
+struct FileIds {
+    /// Document ids start at 1 and keep their order.
+    doc_ids: HashMap<DocumentId, DocumentId>,
+    /// All used transitions in the order of the states.
+    transitions: Vec<TransitionId>,
+    transition_ids: HashMap<TransitionId, TransitionId>,
+    /// All used blocks in the order of their first usage.
+    blocks: Vec<ExecutableContentId>,
+    block_ids: HashMap<ExecutableContentId, ExecutableContentId>,
+}
+
+impl FileIds {
+    fn new(fsm: &Fsm, states: &[&State]) -> FileIds {
+        let mut ids = FileIds::default();
+        let mut doc_ids: Vec<DocumentId> = Vec::new();
+        for state in states {
+            doc_ids.push(state.doc_id);
+            if !state.states.is_empty() {
+                ids.add_transition(state.initial);
+            }
+            for transition in state.transitions.iterator() {
+                ids.add_transition(*transition);
+            }
+            for block in state.onentry.iter().chain(&state.onexit) {
+                ids.add_block(*block);
+            }
+            for invoke in state.invoke.iterator() {
+                doc_ids.push(invoke.doc_id);
+                ids.add_block(invoke.finalize);
+            }
+        }
+        for id in ids.transitions.clone() {
+            let transition = Self::get_transition(fsm, id);
+            doc_ids.push(transition.doc_id);
+            ids.add_block(transition.content);
+        }
+        ids.add_block(fsm.script);
+        // Blocks inside other blocks. The list grows inside the loop.
+        let mut idx = 0;
+        while idx < ids.blocks.len() {
+            for content in &fsm.executableContent[ids.blocks[idx] as usize - 1] {
+                match content.get_type() {
+                    executable_content::TYPE_IF => {
+                        let ec = get_executable_content_as::<If>(content.as_ref());
+                        ids.add_block(ec.content);
+                        ids.add_block(ec.else_content);
+                    }
+                    executable_content::TYPE_FOREACH => {
+                        ids.add_block(
+                            get_executable_content_as::<ForEach>(content.as_ref()).content,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            idx += 1;
+        }
+
+        // Id 0 is used for "none"
+        doc_ids.retain(|id| *id != 0);
+        doc_ids.sort();
+        doc_ids.dedup();
+        ids.doc_ids = (1..).zip(doc_ids).map(|(new, old)| (old, new)).collect();
+        ids
+    }
+
+    fn get_transition(fsm: &Fsm, id: TransitionId) -> &Transition {
+        fsm.transitions
+            .get(&id)
+            .unwrap_or_else(|| panic!("Unknown transition Id {}", id))
+    }
+
+    fn add_transition(&mut self, id: TransitionId) {
+        if id != 0 && !self.transition_ids.contains_key(&id) {
+            self.transitions.push(id);
+            self.transition_ids
+                .insert(id, self.transitions.len() as TransitionId);
+        }
+    }
+
+    fn add_block(&mut self, id: ExecutableContentId) {
+        if id != 0 && !self.block_ids.contains_key(&id) {
+            self.blocks.push(id);
+            self.block_ids
+                .insert(id, self.blocks.len() as ExecutableContentId);
+        }
+    }
 }
 
 impl<'a, W> FsmWriter<'a, W>
@@ -50,6 +143,7 @@ where
         FsmWriter {
             writer,
             id_2_doc_id: HashMap::new(),
+            ids: FileIds::default(),
         }
     }
 
@@ -59,21 +153,30 @@ where
         self.writer.write_str(&fsm.datamodel);
         self.writer.write_u8(fsm.binding.ordinal());
 
-        self.writer.write_usize(fsm.states.len());
-        for state in &fsm.states {
-            self.id_2_doc_id.insert(state.id, state.doc_id);
+        // Document order
+        let mut states: Vec<&State> = fsm.states.iter().collect();
+        states.sort_by_key(|state| state.doc_id);
+        self.ids = FileIds::new(fsm, &states);
+
+        self.writer.write_usize(states.len());
+        for state in &states {
+            let doc_id = self.get_file_doc_id(state.doc_id);
+            self.id_2_doc_id.insert(state.id, doc_id);
         }
-        for state in &fsm.states {
+        for state in &states {
             self.write_state(state);
         }
 
-        self.writer.write_usize(fsm.transitions.len());
-        for transition in fsm.transitions.values() {
-            self.write_transition(transition);
+        let transitions = self.ids.transitions.clone();
+        self.writer.write_usize(transitions.len());
+        for id in transitions {
+            self.write_transition(FileIds::get_transition(fsm, id));
         }
 
-        self.writer.write_usize(fsm.executableContent.len());
-        for content in &fsm.executableContent {
+        let blocks = self.ids.blocks.clone();
+        self.writer.write_usize(blocks.len());
+        for id in blocks {
+            let content = &fsm.executableContent[id as usize - 1];
             self.writer.write_usize(content.len());
             for executable_content in content {
                 self.write_executable_content(executable_content.as_ref());
@@ -106,21 +209,27 @@ where
         }
     }
 
+    fn get_file_doc_id(&self, value: DocumentId) -> DocumentId {
+        self.ids.doc_ids.get(&value).copied().unwrap_or(value)
+    }
+
     pub fn write_doc_id(&mut self, value: DocumentId) {
-        self.writer.write_uint(value as u64);
+        self.writer.write_uint(self.get_file_doc_id(value) as u64);
     }
 
     pub fn write_transition_id(&mut self, value: TransitionId) {
-        self.writer.write_uint(value as u64);
+        let id = self.ids.transition_ids.get(&value).unwrap_or(&value);
+        self.writer.write_uint(*id as u64);
     }
 
     pub fn write_executable_content_id(&mut self, value: ExecutableContentId) {
-        self.writer.write_uint(value as u64);
+        let id = self.ids.block_ids.get(&value).unwrap_or(&value);
+        self.writer.write_uint(*id as u64);
     }
 
     pub fn write_data_map(&mut self, value: &HashMap<String, DataArc>) {
         self.writer.write_usize(value.len());
-        for (key, data) in value {
+        for (key, data) in sorted_entries(value) {
             self.writer.write_str(key.as_str());
             self.writer.write_data_arc(data);
         }

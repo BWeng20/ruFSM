@@ -771,7 +771,7 @@ mod tests {
     fn length_works() {
         init_logging();
         let gd = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         RFsmExpressionDatamodel::add_internal_functions_to_wrapper(&mut gd.lock().unwrap().actions);
@@ -823,7 +823,7 @@ mod tests {
     fn abs_of_works() {
         init_logging();
         let gd = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         RFsmExpressionDatamodel::add_internal_functions_to_wrapper(&mut gd.lock().unwrap().actions);
@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn illegal_event_content_raises_error() {
         let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         let mut event = Event::new_simple("x");
@@ -865,7 +865,7 @@ mod tests {
     #[test]
     fn received_text_is_not_executed() {
         let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         for text in ["1+1", "x ?= 1", "{\"k\":1}"] {
@@ -953,7 +953,7 @@ mod tests {
     /// `{'m': {'k': 1}, 'list': [1,2]}`.
     fn create_datamodel_with_event() -> RFsmExpressionDatamodel {
         let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         ec.add_functions(&mut Fsm::new());
@@ -1376,7 +1376,7 @@ mod tests {
     /// Creates a datamodel with `a = {'k': 1, 'm': {'k': 1}, 'list': [1,2]}`.
     fn create_datamodel_with_map() -> RFsmExpressionDatamodel {
         let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         ec.add_functions(&mut Fsm::new());
@@ -1562,7 +1562,7 @@ mod tests {
     #[test]
     fn condition_accepts_smallest_integer() {
         let mut ec = RFsmExpressionDatamodel::new(create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         ));
         assert_eq!(
@@ -1576,7 +1576,7 @@ mod tests {
     fn to_string_works() {
         init_logging();
         let gd = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         RFsmExpressionDatamodel::add_internal_functions_to_wrapper(&mut gd.lock().unwrap().actions);

@@ -1,0 +1,6 @@
+ÇfsmW2.0Ëxml_contentÊecmascript131Å__id1@1225002Âs0A11121ÀÂs039999À03ÐT<scxml xmlns="http://www.w3.org/2005/07/scxml" version="1.0"><final id="f"/></scxml>0015Ãend@ 0121011200242151Ëdone.invoke922418Ðe// Text with , CDATA and references
+        var a = 1 < 2 && 3 > 2;
+        var b = "<b/>" + '&amp;';13Ã"'	8Ð"several  lines" + "
+"25À993Ñ<x:a xmlns:x="http://example.com/x?a=1&amp;b=2" xmlns:y="urn:&quot;y&quot;" y:n="&quot;1&quot; &lt; 2" z="&#10;&#13;  '">text ]]&gt; &amp; &lt;c><b/><c></c><d/>
+          <x:e xmlns:y="urn:other" y:f="1"><y:g/></x:e><h xmlns="urn:h"><i/></h><y:j x:k=""/></x:a>
+        tail0À08Ãxml3999095À993Í1 < 2  Ã¼ â‚¬0À08Ätext499909010

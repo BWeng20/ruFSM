@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn parser_can_parse_a_simple_expression_without_identifiers() {
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
 
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn expressions_prioritize_multiplication_division_operations() {
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
 
@@ -748,7 +748,7 @@ mod tests {
         println!("Parsed: {:?}", r2);
 
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         let mut hs1 = HashMap::new();
@@ -782,7 +782,7 @@ mod tests {
         println!("Parsed: {:?}", r1);
 
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
 
@@ -812,7 +812,7 @@ mod tests {
         println!("Parsed: {:?}", r1);
 
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         let rs1 = r1.execute(&mut global_data.lock().unwrap(), true);
@@ -845,7 +845,7 @@ mod tests {
     /// Executes the statements in the same context and checks the result of the last one.
     fn assert_result(statements: &[&str], expected: Data) {
         let global_data = create_global_data_arc(
-            #[cfg(feature = "Trace_Method")]
+            #[cfg(feature = "Trace")]
             TraceMode::ALL,
         );
         let mut guard = global_data.lock().unwrap();

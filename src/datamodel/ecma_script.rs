@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::rc::Rc;
 use std::string::ToString;
 
 use boa_engine::ast::operations::lexically_declared_names;
 use boa_engine::ast::scope::Scope;
 use boa_engine::context::ContextBuilder;
 use boa_engine::interner::{Interner, Sym};
+use boa_engine::module::IdleModuleLoader;
 use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::parser::Parser;
@@ -219,7 +221,11 @@ impl ECMAScriptDatamodel {
     pub fn new(global_data: GlobalDataArc) -> ECMAScriptDatamodel {
         let mut datamodel = ECMAScriptDatamodel {
             global_data,
-            context: ContextBuilder::new().build().unwrap(),
+            // By default, scripts could load modules from the working directory.
+            context: ContextBuilder::new()
+                .module_loader(Rc::new(IdleModuleLoader))
+                .build()
+                .unwrap(),
             strict_mode: false,
             system_variables: HashMap::new(),
         };

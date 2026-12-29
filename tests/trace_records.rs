@@ -93,6 +93,7 @@ fn describe(records: &[Arc<TraceRecord>]) -> Vec<String> {
             TraceContent::InternalEventSent { event } => format!("raise {}", event.name),
             TraceContent::InternalEventReceived { event } => format!("internal {}", event.name),
             TraceContent::ExternalEventSent { event, .. } => format!("send {}", event.name),
+            TraceContent::RemoteEventSent { event, .. } => format!("remote {}", event.name),
             TraceContent::ExternalEventReceived { event } => format!("external {}", event.name),
         })
         .collect()
@@ -183,6 +184,7 @@ fn invoked_session_refers_to_its_parent() {
             datamodel: "rfsm-expression".to_string(),
             parent: Some(session.session_id),
             invoke_id: Some("child".to_string()),
+            run: None,
         }
     );
     let child_records = records_until_end(child.session);

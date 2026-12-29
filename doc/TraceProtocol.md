@@ -1,18 +1,24 @@
 # Trace Protocol
 
-Protocol to monitor and control the sessions of a program, version 1.
+Protocol to monitor and control the sessions of a program and to upload and start FSMs, version 1.
 
 All messages are JSON objects, sent as WebSocket text messages. The protocol doesn't depend on the transport,
 see [trace_connection.rs](../src/tracer/trace_connection.rs).
 Clients shall ignore unknown members and unknown types of traces.
 
+The trace server of [javaFSM](https://github.com/BWeng20/javaFSM) uses the same protocol. The texts of errors can differ.
+
 ## Start the Server
 
-The server needs the feature `TraceServer`. With the `fsm` tool:
+The server needs the feature `TraceServer`, which is not part of the default features, and is only started if the option `-trace:port` is given.
+With the `fsm` tool:
 
 ```
-cargo run --features TraceServer --bin fsm -- -trace:port 4711 <scxml-file>
+cargo run --features TraceServer --bin fsm -- -trace:port 4711 [[<name>=]<scxml-file> ...]
 ```
+
+Without a file, the tool waits for clients that upload and start FSMs, and runs until it is stopped. With a file, it
+starts it immediately and ends if all runs have ended.
 
 | Option                | Description                                               |
 |-----------------------|-----------------------------------------------------------|
@@ -27,6 +33,12 @@ The connection is not encrypted.
 
 Browsers permit all web pages to connect to local servers. So connections of web pages are rejected, except for the
 pages in `TraceServerOptions::allowed_origins`.
+
+## FSMs in Web Pages
+
+A [web page](../wasm/README.md) can't accept connections. So it connects to the client, e.g. to `ws://127.0.0.1:4712`, the
+default of the [Trace Client](../README.md#trace-client). Everything else is the same: the page sends `hello` first and then
+answers the requests of the client. The client should reject pages with an unknown `Origin`, as they could show wrong data.
 
 ## Requests
 
@@ -45,11 +57,19 @@ The optional number `id` is returned with the response.
 | `{"id":9, "request":"stepSession", "session":1}`       | `ok`. The paused session handles one event.                  |
 | `{"id":10, "request":"resumeSession", "session":1}`    | `ok`. The session continues.                                 |
 | `{"id":11, "request":"evaluate", "session":1, "expression":"x + 1"}` | `result`, as soon as the session has evaluated the expression. |
+| `{"id":12, "request":"upload", "package":"light", "main":"main.scxml", "files":{"main.scxml":"<scxml ...", "sub/child.scxml":"<scxml ..."}}` | `uploaded`, or `error` with all `errors` of the package. |
+| `{"id":13, "request":"packages"}`                      | `packages`                                                   |
+| `{"id":14, "request":"start", "name":"bernd", "package":"light", "version":2, "data":{"x":1}}` | `run`. All members except `package` are optional. |
+| `{"id":15, "request":"runs"}`                          | `runs`                                                       |
+| `{"id":16, "request":"stop", "run":1}`                 | `ok`. All sessions of the run will be cancelled.             |
+| `{"id":17, "request":"restart", "run":1, "version":2, "data":{"x":1}}` | `run`, after the old run has ended.           |
 
 `data` is optional and can be any JSON value, it is available as `_event.data`. Strings are never evaluated.
 
 A cancelled session finishes its current transition, leaves all active states, including their `onexit`, and cancels the
 sessions it has invoked. Events that are still in its queue are not handled. If the session was invoked itself, its parent gets no event.
+
+A request can have up to 16 MiB. The server closes the connection if it is larger.
 
 `ok` only means that the session has got the event. The traces show what happens with it.
 
@@ -69,16 +89,42 @@ The expression is evaluated in the datamodel of the session, between two events 
 data. Errors are only returned to the client, the session gets no `error.execution`. An expression that doesn't end blocks
 the session. `value` is any JSON value, functions and undefined values are `null`.
 
+### Packages and Runs
+
+These requests are possible if `hello` contains `"fsmServer":true`. They are handled one after the other, responses to
+other requests can arrive before.
+
+* A **package** contains an FSM with all text files it needs, e.g. scripts and the documents of invoked FSMs. Each upload
+  adds a new version, starting with 1. Packages are kept in memory until the server ends. Paths are relative to the
+  file that contains them. Files that are not part of the package are searched on the computer of the server or in the web,
+  but only if the server allows it, see [Access of Uploaded FSMs](../README.md#access-of-uploaded-fsms).
+* Uploads are checked, including all FSMs that are invoked with a fixed `src`. Calculated paths, documents from the web
+  and inline FSMs are only checked if they are used.
+* The files the server was started with are also packages, named by their path. They are read again with each start.
+* A run can have a **name**, so the same package can be used several times. No other active run can have the same name.
+  A restart keeps it. Other programs can use it to send events, see [Event Protocol](EventProtocol.md).
+* A **run** is a started session with all sessions that are invoked by it. The same package can run several times. A run
+  always uses the files of its own version. It continues if the client disconnects.
+* `version` is optional, by default the newest one is used. `data` is optional, it contains initial values for the
+  top-level `<data>` elements of the FSM.
+* A restart uses fresh data. If the new version can't be read, the old run continues. If the old run doesn't end
+  within 5 seconds, nothing is started.
+* Sessions can't send events to sessions of other runs with `#_scxml_<sessionid>`, they get `error.communication`.
+
 ## Messages of the Server
 
 | Type       | Description                                                                                          |
 |------------|------------------------------------------------------------------------------------------------------|
-| `hello`    | Always the first message, with `protocol`, `program`, `version` and `loginRequired`.                 |
+| `hello`    | Always the first message, with `protocol`, `program`, `version`, `loginRequired` and `fsmServer`.    |
 | `ok`       | The request was successful.                                                                          |
-| `error`    | The request failed, see `message`.                                                                   |
+| `error`    | The request failed, see `message`. A rejected package has also a list with all `errors`.             |
 | `snapshot` | The `sessions` and the `sequence` number of the last trace that is considered.                       |
 | `model`    | States and transitions of the FSM of a session.                                                      |
 | `result`   | The `value` of an evaluated expression. Responses to later requests can arrive before.               |
+| `uploaded` | The `package` and its new `version`.                                                                 |
+| `packages` | List `packages` with `name` and the newest `version`.                                                |
+| `run`      | The new run: `run` (its number), `name` (if it has one), `package`, `version`, `session` (the started one) and `phase`.      |
+| `runs`     | List `runs` with the same members. The last 100 ended runs are kept.                                 |
 | `traces`   | New `records`. If `lost` is true, the client was too slow and older traces were removed.             |
 
 To get a consistent view, a client requests a `snapshot` and subscribes with its `sequence`.
@@ -92,6 +138,7 @@ If traces were lost, it does the same again.
 ```
 
 `phase` is `running`, `paused`, `ended` or `failed`. `parent` and `invokeId` are only set for invoked sessions.
+`run` is only set if the session belongs to a run. The `phase` of a run is `running`, `stopping` or `ended`.
 The last 100 ended sessions are kept.
 
 ### Model
@@ -112,7 +159,7 @@ Each trace has a `sequence` number, `timeMs` (milliseconds since 1970-01-01 UTC)
 
 | Type                    | Members                                                                         |
 |-------------------------|---------------------------------------------------------------------------------|
-| `sessionStarted`        | `name`, `file`, `datamodel`, `parent`, `invokeId`                               |
+| `sessionStarted`        | `name`, `file`, `datamodel`, `parent`, `invokeId`, `run`                        |
 | `sessionEnded`          | `failed`                                                                        |
 | `sessionPaused`         |                                                                                 |
 | `sessionResumed`        |                                                                                 |
@@ -122,6 +169,7 @@ Each trace has a `sequence` number, `timeMs` (milliseconds since 1970-01-01 UTC)
 | `internalEventSent`     | `event`                                                                         |
 | `internalEventReceived` | `event`                                                                         |
 | `externalEventSent`     | `event`, `to` (the receiving session)                                           |
+| `remoteEventSent`       | `event`, `target` (the address of a session of another program, see [Event Protocol](EventProtocol.md)) |
 | `externalEventReceived` | `event`                                                                         |
 
 An `event` contains `name`, `eventType` and optionally `sendId`, `invokeId`, `origin` and `data`.

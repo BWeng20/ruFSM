@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Tests of ruFsm in browsers</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem; color-scheme: light dark; }
+    .failed { color: #d33; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+<h1>Tests of ruFsm in browsers</h1>
+<p id="summary">Running...</p>
+<ul id="results"></ul>
+<script type="module">
+  import { runTests } from './tests.js';
+
+  const list = document.getElementById('results');
+  const { passed, failed } = await runTests((name, error) => {
+    const item = list.appendChild(document.createElement('li'));
+    item.textContent = error ? `${name}: ${error}` : `${name}: ok`;
+    item.className = error ? 'failed' : '';
+  });
+  document.getElementById('summary').textContent = `${passed} passed, ${failed} failed`;
+</script>
+</body>
+</html>

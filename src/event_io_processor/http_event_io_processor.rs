@@ -23,10 +23,12 @@ use rocket::{route, Request, Response};
 use rocket::{routes, Config};
 use url::Url;
 
+#[cfg(feature = "xml")]
+use crate::access_limits::AccessLimits;
 use crate::common::{debug, error, info, ArgOption};
 use crate::datamodel::{data_to_json, Data, GlobalDataArc, BASIC_HTTP_EVENT_PROCESSOR};
-use crate::event_io_processor::{EventIOProcessor, ExternalQueueContainer};
-use crate::fsm::{Event, ParamPair, SessionId};
+use crate::event_io_processor::EventIOProcessor;
+use crate::fsm::{is_platform_signal, Event, ParamPair, SessionId};
 use crate::fsm_executor::ExecutorStateArc;
 
 pub const SCXML_EVENT_NAME: &str = "_scxmleventname";
@@ -82,7 +84,6 @@ pub fn parse_http_port(value: &str) -> Result<u16, String> {
 pub struct BasicHTTPEventIOProcessor {
     pub shutdown_guard: Shutdown,
     pub location: String,
-    pub queues: ExternalQueueContainer,
     pub executor_state: ExecutorStateArc,
     /// Maximum time to send an event. None if there is no limit. See [HTTP_TIMEOUT_OPTION].
     pub timeout: Option<Duration>,
@@ -194,6 +195,12 @@ fn rocket_receive_event(
                 event.name = event_name
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| DEFAULT_EVENT_NAME.to_string());
+                if is_platform_signal(&event.name) {
+                    return (
+                        rocket::http::Status::BadRequest,
+                        format!("Illegal event name '{}'", event.name),
+                    );
+                }
 
                 debug!("Sending HTTP Event '{}' [{:?}]", event, event.param_values);
                 match scxml_session.sender.send(Box::new(event)) {
@@ -460,7 +467,6 @@ impl BasicHTTPEventIOProcessor {
             shutdown_guard: shutdown,
             // The base uri for requests.
             location: format!("http://{}:{}/scxml/", location_name, port),
-            queues: ExternalQueueContainer::new(),
             executor_state: execute_state,
             timeout: Some(HTTP_DEFAULT_TIMEOUT),
         };
@@ -481,15 +487,10 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
         TYPES
     }
 
-    fn get_external_queues(&mut self) -> &mut ExternalQueueContainer {
-        &mut self.queues
-    }
-
     fn get_copy(&self) -> Box<dyn EventIOProcessor> {
         let b = BasicHTTPEventIOProcessor {
             shutdown_guard: self.shutdown_guard.clone(),
             location: self.location.clone(),
-            queues: self.queues.clone(),
             executor_state: self.executor_state.clone(),
             timeout: self.timeout,
         };
@@ -567,11 +568,31 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
             }
         };
 
-        let agent: ureq::Agent = ureq::config::Config::builder()
+        #[allow(unused_mut)]
+        let mut config = ureq::config::Config::builder()
             .timeout_global(self.timeout)
-            .proxy(None)
-            .build()
-            .into();
+            .proxy(None);
+        #[cfg(feature = "xml")]
+        {
+            let limits = {
+                let global = global.lock().unwrap();
+                let executor = global.executor.as_ref();
+                executor.map(|executor| executor.access_limits().clone())
+            };
+            if let Some(limits) = limits.filter(AccessLimits::has_event_limits) {
+                if let Err(message) = limits.check_event_target(url.as_str()) {
+                    error!("Can't send to '{}'. {}", target, message);
+                    global
+                        .lock()
+                        .unwrap()
+                        .enqueue_internal(Event::error_communication(&event));
+                    return false;
+                }
+                // They could lead to a forbidden address.
+                config = config.max_redirects(0);
+            }
+        }
+        let agent: ureq::Agent = config.build().into();
         let mut request = agent.post(url.as_str());
         let r = if let Some(content) = &event.content {
             if !event.name.is_empty() {
@@ -598,6 +619,15 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
         };
 
         match r {
+            // These ask to send the event to another address.
+            Ok(response) if matches!(response.status().as_u16(), 307 | 308) => {
+                error!("Failed to send to {}. It was redirected", target);
+                global
+                    .lock()
+                    .unwrap()
+                    .enqueue_internal(Event::error_communication(&event));
+                false
+            }
             Ok(_) => true,
             Err(err) => {
                 error!("Failed to send to {}. {}", target, err);
@@ -622,8 +652,6 @@ impl EventIOProcessor for BasicHTTPEventIOProcessor {
     fn shutdown(&mut self) {
         info!("HTTP Event IO Processor shutdown...");
         self.shutdown_guard.clone().notify();
-        // Shutdown all FSMs
-        self.queues.shutdown();
     }
 }
 
@@ -646,7 +674,7 @@ mod tests {
     use crate::datamodel::{create_data_arc, create_global_data_arc};
     #[cfg(all(feature = "xml", feature = "RfsmExpressionModel"))]
     use crate::fsm::FinishMode;
-    use crate::fsm::{ScxmlSession, ERROR_LIMIT_OPTION};
+    use crate::fsm::{ScxmlSession, ERROR_LIMIT_OPTION, EVENT_CANCEL_SESSION, EVENT_WAKE_UP};
     use crate::fsm_executor::FsmExecutor;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
@@ -692,7 +720,6 @@ mod tests {
         BasicHTTPEventIOProcessor {
             shutdown_guard: server.shutdown(),
             location: String::new(),
-            queues: ExternalQueueContainer::new(),
             executor_state: FsmExecutor::new_without_io_processor().state,
             timeout: Some(HTTP_DEFAULT_TIMEOUT),
         }
@@ -1002,6 +1029,26 @@ mod tests {
             let request = client.post(uri).header(ContentType::Plain).body(body);
             assert_eq!(request.dispatch().status(), status);
         }
+
+        // The name can be part of the query or of the form.
+        for name in [EVENT_CANCEL_SESSION, EVENT_WAKE_UP] {
+            let parameter = format!("{}={}", SCXML_EVENT_NAME, name);
+            for (uri, content_type, body) in [
+                (
+                    format!("/scxml/1?{}", parameter),
+                    ContentType::Plain,
+                    "text",
+                ),
+                (
+                    "/scxml/1".to_string(),
+                    ContentType::Form,
+                    parameter.as_str(),
+                ),
+            ] {
+                let request = client.post(uri).header(content_type).body(body);
+                assert_eq!(request.dispatch().status(), Status::BadRequest, "{}", name);
+            }
+        }
         assert!(receiver.try_recv().is_err());
     }
 
@@ -1052,6 +1099,51 @@ mod tests {
     }
 
     /// The option has to be passed from the executor to the processor.
+    #[test]
+    fn redirected_events_are_not_lost() {
+        let (uri, _requests) =
+            start_server("307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/");
+        let global = new_global_data();
+        let event = Event::new_simple("test");
+        assert!(!new_processor().send(&global, &uri, event));
+        let error = global.lock().unwrap().internalQueue.dequeue();
+        assert_eq!(error.name, "error.communication");
+    }
+
+    #[cfg(feature = "xml")]
+    #[test]
+    fn targets_are_limited() {
+        let send = |limits: AccessLimits, target: &str| {
+            let mut executor = FsmExecutor::new_without_io_processor();
+            executor.access_limits = limits;
+            let global = new_global_data();
+            global.lock().unwrap().executor = Some(Box::new(executor));
+            let event = Event::new_simple("test");
+            let is_sent = new_processor().send(&global, target, event);
+            let mut guard = global.lock().unwrap();
+            assert_eq!(guard.internalQueue.isEmpty(), is_sent);
+            if !is_sent {
+                let error = guard.internalQueue.dequeue();
+                assert_eq!(error.name, "error.communication");
+            }
+            is_sent
+        };
+        assert!(!send(AccessLimits::strict(), "http://example.invalid/"));
+
+        // The event was received, but the redirection is only followed without limits.
+        for (limits, is_followed) in [
+            (AccessLimits::strict(), false),
+            (AccessLimits::unlimited(), true),
+        ] {
+            let (other, other_requests) = start_server("200 OK");
+            let status: &'static str = format!("303 See Other\r\nLocation: {}", other).leak();
+            let (uri, requests) = start_server(status);
+            assert!(send(limits, &uri));
+            assert!(requests.try_recv().is_ok());
+            assert_eq!(other_requests.try_recv().is_ok(), is_followed);
+        }
+    }
+
     #[test]
     fn send_stops_after_the_timeout() {
         let mut executor = FsmExecutor::new_without_io_processor();

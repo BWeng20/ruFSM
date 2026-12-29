@@ -10,20 +10,20 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, mem, str, string::String};
 
-use quick_xml::escape::unescape;
+use quick_xml::escape::{unescape, EscapeError};
 use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
 use quick_xml::{NsReader, Reader};
 use url::Url;
 
+use crate::access_limits::AccessLimits;
 #[cfg(feature = "Debug_Reader")]
 use crate::common::debug;
-use crate::common::info;
 use crate::common::ArgOption;
+use crate::common::{info, monotonic_time};
 use crate::datamodel::{create_data_arc, Data, SourceCode};
 use crate::executable_content::{
     get_opt_executable_content_as, get_safe_executable_content_as, parse_duration_to_milliseconds,
@@ -37,7 +37,7 @@ use crate::fsm::{
     map_history_type, BindingType, DoneData, ExecutableContentId, Fsm, HistoryType, Invoke,
     Parameter, State, StateId, Transition, TransitionId, TransitionType,
 };
-use crate::source_file::SourceFile;
+use crate::source_file::{name_of_file, SourceFile};
 
 pub type AttributeMap = HashMap<String, String>;
 pub type XReader<'a> = NsReader<&'a [u8]>;
@@ -282,6 +282,7 @@ struct ReaderState {
     executable_content_stack: Vec<(ExecutableContentId, &'static str)>,
     current_executable_content: ExecutableContentId,
     include_paths: Vec<PathBuf>,
+    access_limits: AccessLimits,
 }
 
 impl ReaderState {
@@ -303,6 +304,7 @@ impl ReaderState {
             search_working_directory: false,
             content: "".to_string(),
             include_paths: Vec::new(),
+            access_limits: AccessLimits::unlimited(),
         }
     }
 
@@ -326,6 +328,11 @@ impl ReaderState {
         #[cfg(feature = "Debug_Reader")]
 
         debug!(">>> Reading {:?}", self.file);
+
+        // XML: All line breaks are read as "\n".
+        if self.content.contains('\r') {
+            self.content = self.content.replace("\r\n", "\n").replace('\r', "\n");
+        }
 
         // @TODO: reader needs a mutable reference to "content", for processing user content we need a read-only-ref.
         // How we can share instead of "clone"?
@@ -710,31 +717,18 @@ impl ReaderState {
     }
 
     /// Reads from a URL or a path. Returns the content and, if it wasn't loaded from the web, the file.\
-    /// TODO: Add global restrictions for the files and web addresses an FSM can use.\
+    /// Fails if the access is not allowed.\
     /// The current file isn't changed, as relative paths start at the file that contains them.
     fn read_from_url(&self, url_s: &str) -> Result<(String, Option<SourceFile>), String> {
         match Self::get_web_address(url_s) {
             Err(path) => self.read_from_path(&path),
+            #[cfg(target_arch = "wasm32")]
+            Ok(_) => Err(format!("Can't load {}, there is no web access", url_s)),
+            #[cfg(not(target_arch = "wasm32"))]
             Ok(url) => {
                 #[cfg(feature = "Debug_Reader")]
                 debug!("read from URL {}", url);
-                let agent: ureq::Agent = ureq::config::Config::builder()
-                    .timeout_connect(Some(Duration::from_secs(30)))
-                    .proxy(None)
-                    .build()
-                    .into();
-                match agent.get(url.as_str()).call() {
-                    Ok(mut r) if r.status().is_success() => match r.body_mut().read_to_string() {
-                        Ok(content) => Ok((content, None)),
-                        Err(err) => Err(format!("Failed to load from {}. {}", url_s, err)),
-                    },
-                    Ok(r) => Err(format!(
-                        "Failed to load from {}. Status {}",
-                        url_s,
-                        r.status()
-                    )),
-                    Err(e) => Err(format!("Failed to download {}. {}", url_s, e)),
-                }
+                self.access_limits.load(&url).map(|content| (content, None))
             }
         }
     }
@@ -1500,8 +1494,9 @@ impl ReaderState {
     }
 
     /// Reads the content of the current element until its end-tag is encountered.\
-    /// Text is decoded. Content that contains elements is returned as unmodified XML.
+    /// Text is decoded. Content that contains elements is returned as XML, see "normalize_xml".
     fn read_content(&mut self, reader: &mut XReader) -> R<String> {
+        let namespaces = reader.resolver().clone();
         // Scripts often contain "&&", see "decode_text".
         reader.config_mut().allow_dangling_amp = true;
         let span = Self::read_to_end(reader, QName(&self.current.qualified_tag));
@@ -1510,7 +1505,7 @@ impl ReaderState {
         let raw = self.content[(span.start as usize)..(span.end as usize)].trim();
         let content = match decode_text(raw) {
             Some(text) => text.trim().to_string(),
-            None => raw.to_string(),
+            None => normalize_xml(raw, &namespaces),
         };
         #[cfg(feature = "Debug_Reader")]
         debug!(
@@ -1753,7 +1748,7 @@ impl ReaderState {
                 self.fsm.name.clone_from(n);
             }
             None => {
-                // @TODO: Filename?
+                // Keeps the name of the file, if known.
             }
         }
         if let Some(datamodel) = attr.get(ATTR_DATAMODEL) {
@@ -1918,7 +1913,7 @@ impl ReaderState {
     /// Searches the path relative to the current file, then relative to the include paths, both
     /// without leading slashes. At last, it's used as absolute path.
     fn get_resolved_path(&self, path: &str) -> Result<SourceFile, String> {
-        SourceFile::resolve(
+        self.access_limits.resolve(
             path,
             self.file.as_ref(),
             self.search_working_directory,
@@ -2017,9 +2012,9 @@ impl ReaderState {
 fn decode_attributes(attr: &mut Attributes) -> R<AttributeMap> {
     attr.map(|attr_result| match attr_result {
         Ok(a) => {
-            let value = unescape(&a.value)
+            let value = decode_attribute_value(&a.value)
                 .map_err(|err| format!("unable to read attribute value {:?}, {:?}", &a, err))?;
-            Ok((a.key.as_ref().to_string(), value.to_string()))
+            Ok((a.key.as_ref().to_string(), value))
         }
         Err(err) => Err(format!(
             "unable to read key in DefaultSettings, err = {:?}",
@@ -2027,6 +2022,141 @@ fn decode_attributes(attr: &mut Attributes) -> R<AttributeMap> {
         )),
     })
     .collect()
+}
+
+/// Writes XML in a uniform way, as javaFSM does: without comments, with double quotes and with the declarations of
+/// all prefixes that are used. Returns malformed content unmodified.\
+/// outer - The namespaces at the start of the content.
+fn normalize_xml(raw: &str, outer: &NamespaceResolver) -> String {
+    try_normalize_xml(raw, outer).unwrap_or_else(|| raw.to_string())
+}
+
+fn try_normalize_xml(raw: &str, outer: &NamespaceResolver) -> Option<String> {
+    let mut reader = Reader::from_str(raw);
+    reader.config_mut().allow_dangling_amp = true;
+    let mut xml = String::with_capacity(raw.len());
+    // The declared prefixes of the open elements.
+    let mut prefixes: Vec<Vec<String>> = Vec::new();
+    // True if the last start-tag is not closed.
+    let mut is_open = false;
+    loop {
+        let event = reader.read_event().ok()?;
+        if is_open && !matches!(event, Event::End(_)) {
+            xml.push('>');
+            is_open = false;
+        }
+        match event {
+            Event::Start(e) => {
+                let declared = append_start_tag(&mut xml, &e, &prefixes, outer)?;
+                prefixes.push(declared);
+                is_open = true;
+            }
+            Event::Empty(e) => {
+                append_start_tag(&mut xml, &e, &prefixes, outer)?;
+                xml.push_str("/>");
+            }
+            Event::End(e) => {
+                prefixes.pop()?;
+                if is_open {
+                    xml.push_str("/>");
+                } else {
+                    xml.push_str(&format!("</{}>", e.name().as_ref()));
+                }
+                is_open = false;
+            }
+            Event::Text(t) => append_escaped(&mut xml, &t, false),
+            Event::CData(t) => append_escaped(&mut xml, &t, false),
+            // See "decode_text"
+            Event::GeneralRef(r) => {
+                let reference = format!("&{};", &*r);
+                let text = unescape(&reference).unwrap_or(Cow::Borrowed(&reference));
+                append_escaped(&mut xml, &text, false);
+            }
+            Event::Eof => return Some(xml.trim().to_string()),
+            // Comments etc.
+            _ => {}
+        }
+    }
+}
+
+/// Appends the start-tag without the closing bracket. Returns the prefixes that are declared by it.
+fn append_start_tag(
+    xml: &mut String,
+    e: &BytesStart,
+    open: &[Vec<String>],
+    outer: &NamespaceResolver,
+) -> Option<Vec<String>> {
+    let mut declared: Vec<String> = Vec::new();
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    xml.push('<');
+    xml.push_str(e.name().as_ref());
+    for attribute in e.attributes() {
+        let attribute = attribute.ok()?;
+        let name: &str = attribute.key.as_ref();
+        let value = decode_attribute_value(&attribute.value).ok()?;
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            declared.push(name.trim_start_matches("xmlns").replace(':', ""));
+            append_attribute(xml, name, &value);
+        } else {
+            attributes.push((name.to_string(), value));
+        }
+    }
+
+    // Declares a prefix that was declared outside the content. It would be illegal XML otherwise.
+    let mut declare_missing = |xml: &mut String, name: &str| {
+        let Some(prefix) = QName(name).prefix() else {
+            return;
+        };
+        let name: &str = prefix.as_ref();
+        if name == "xml"
+            || declared
+                .iter()
+                .chain(open.iter().flatten())
+                .any(|p| p == name)
+        {
+            return;
+        }
+        if let ResolveResult::Bound(Namespace(ns)) = outer.resolve_prefix(Some(prefix), true) {
+            // The resolver doesn't decode the references.
+            let ns = decode_attribute_value(ns).unwrap_or_else(|_| ns.to_string());
+            append_attribute(xml, &format!("xmlns:{}", name), &ns);
+            declared.push(name.to_string());
+        }
+    };
+    declare_missing(xml, e.name().as_ref());
+    for (name, value) in &attributes {
+        declare_missing(xml, name);
+        append_attribute(xml, name, value);
+    }
+    Some(declared)
+}
+
+fn append_attribute(xml: &mut String, name: &str, value: &str) {
+    xml.push_str(&format!(" {}=\"", name));
+    append_escaped(xml, value, true);
+    xml.push('"');
+}
+
+fn append_escaped(xml: &mut String, text: &str, is_attribute: bool) {
+    for c in text.chars() {
+        match c {
+            '&' => xml.push_str("&amp;"),
+            '<' => xml.push_str("&lt;"),
+            '"' if is_attribute => xml.push_str("&quot;"),
+            // Would be converted to spaces in attributes.
+            '\n' | '\t' if is_attribute => xml.push_str(&format!("&#{};", c as u32)),
+            '\r' => xml.push_str("&#13;"),
+            '>' if !is_attribute && xml.ends_with("]]") => xml.push_str("&gt;"),
+            _ => xml.push(c),
+        }
+    }
+}
+
+/// Decodes the value of an attribute. As defined by XML, line breaks and tabs are read as spaces if they are
+/// not written as reference.
+fn decode_attribute_value(raw: &str) -> Result<String, EscapeError> {
+    let value = raw.replace(['\n', '\r', '\t'], " ");
+    unescape(&value).map(|value| value.to_string())
 }
 
 /// Decodes XML text: references are replaced, CDATA sections are unwrapped and comments removed.\
@@ -2046,7 +2176,7 @@ fn decode_text(raw: &str) -> Option<String> {
                 text.push_str(&unescape(&reference).unwrap_or(Cow::Borrowed(&reference)));
             }
             Ok(Event::CData(t)) => text.push_str(&t),
-            Ok(Event::Comment(_)) => {}
+            Ok(Event::Comment(_) | Event::PI(_)) => {}
             Ok(Event::Eof) => return Some(text),
             _ => return None,
         }
@@ -2063,15 +2193,26 @@ pub fn parse_from_source_file(
     file: SourceFile,
     include_paths: &[PathBuf],
 ) -> Result<Box<Fsm>, String> {
+    parse_with_limits(file, include_paths, &AccessLimits::unlimited())
+}
+
+/// Read and parse the FSM from an XML file. The file itself is not checked.
+pub(crate) fn parse_with_limits(
+    file: SourceFile,
+    include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
+) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
+    rs.access_limits = access_limits.clone();
+    rs.fsm.name = name_of_file(&file.to_string()).to_string();
     rs.process_file(file)?;
     Ok(rs.finish())
 }
 
 /// Read and parse the FSM from a URL
 pub fn parse_from_url(uri: String, include_paths: &[PathBuf]) -> Result<Box<Fsm>, String> {
-    parse_from_url_in_file(&uri, None, include_paths)
+    parse_from_url_in_file(&uri, None, include_paths, &AccessLimits::unlimited())
 }
 
 /// Read and parse the FSM from a URL. Relative paths start at the file that contains the URL.
@@ -2079,18 +2220,21 @@ fn parse_from_url_in_file(
     uri: &str,
     containing_file: Option<&SourceFile>,
     include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
 ) -> Result<Box<Fsm>, String> {
-    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let start = monotonic_time();
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
+    rs.access_limits = access_limits.clone();
     rs.file = containing_file.cloned();
     rs.search_working_directory = true;
     let (source, file) = rs.read_from_url(uri)?;
     rs.search_working_directory = false;
     rs.content = source;
+    rs.fsm.name = name_of_file(uri).to_string();
     rs.file = file;
     rs.process()?;
-    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let end = monotonic_time();
     info!(
         "'{}' (XML) loaded in {}ms",
         rs.fsm.name,
@@ -2105,17 +2249,24 @@ pub(crate) fn parse_for_session(
     uri: &str,
     containing_file: Option<&SourceFile>,
     include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
 ) -> Result<Box<Fsm>, String> {
-    if is_direct_path(uri, containing_file) {
-        parse_from_xml_file(Path::new(uri), include_paths)
+    if is_direct_path(uri, containing_file, include_paths, access_limits) {
+        let file = SourceFile::Local(PathBuf::from(uri));
+        parse_with_limits(file, include_paths, access_limits)
     } else {
-        parse_from_url_in_file(uri, containing_file, include_paths)
+        parse_from_url_in_file(uri, containing_file, include_paths, access_limits)
     }
 }
 
-fn is_direct_path(uri: &str, containing_file: Option<&SourceFile>) -> bool {
+fn is_direct_path(
+    uri: &str,
+    containing_file: Option<&SourceFile>,
+    include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
+) -> bool {
     let path = Path::new(uri);
-    (containing_file.is_none() || path.has_root()) && path.exists()
+    (containing_file.is_none() || path.has_root()) && access_limits.is_usable(path, include_paths)
 }
 
 /// Finds the file of an invoked FSM. Returns None if it has to be loaded from the web.
@@ -2123,13 +2274,16 @@ pub(crate) fn find_file(
     uri: &str,
     containing_file: Option<&SourceFile>,
     include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
 ) -> Result<Option<SourceFile>, String> {
-    if is_direct_path(uri, containing_file) {
+    if is_direct_path(uri, containing_file, include_paths, access_limits) {
         return Ok(Some(SourceFile::Local(PathBuf::from(uri))));
     }
     match ReaderState::get_web_address(uri) {
         Ok(_) => Ok(None),
-        Err(path) => SourceFile::resolve(&path, containing_file, true, include_paths).map(Some),
+        Err(path) => access_limits
+            .resolve(&path, containing_file, true, include_paths)
+            .map(Some),
     }
 }
 
@@ -2143,7 +2297,7 @@ pub fn parse_from_xml_with_includes(
     xml: String,
     include_paths: &[PathBuf],
 ) -> Result<Box<Fsm>, String> {
-    parse_content(xml, None, include_paths)
+    parse_content(xml, None, include_paths, &AccessLimits::unlimited())
 }
 
 /// Reads the FSM from an XML String that is part of some file.
@@ -2151,9 +2305,11 @@ pub(crate) fn parse_content(
     xml: String,
     containing_file: Option<&SourceFile>,
     include_paths: &[PathBuf],
+    access_limits: &AccessLimits,
 ) -> Result<Box<Fsm>, String> {
     let mut rs = ReaderState::new();
     rs.include_paths = Vec::from(include_paths);
+    rs.access_limits = access_limits.clone();
     rs.file = containing_file.cloned();
     rs.search_working_directory = true;
     rs.content = xml;

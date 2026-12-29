@@ -10,29 +10,44 @@ use std::fs::File;
 use std::io::BufReader;
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SendError, Sender};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
 #[cfg(feature = "xml")]
 use std::time::Duration;
 
+#[cfg(feature = "xml")]
+use crate::access_limits::AccessLimits;
 use crate::actions::ActionWrapper;
 #[cfg(feature = "Debug")]
 use crate::common::debug;
+#[cfg(all(feature = "WebSocketEventIOProcessor", not(target_arch = "wasm32")))]
+use crate::common::error;
 use crate::datamodel::DATAMODEL_OPTION_PREFIX;
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use crate::datamodel::SCXML_EVENT_PROCESSOR;
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use crate::event_io_processor::host_connections::{HostConnectionOptions, HostConnections};
 #[cfg(feature = "BasicHttpEventIOProcessor")]
 use crate::event_io_processor::http_event_io_processor::{
     parse_http_port, BasicHTTPEventIOProcessor, HTTP_DEFAULT_PORT, HTTP_PORT_OPTION,
 };
+#[cfg(feature = "WebSocketEventIOProcessor")]
+use crate::event_io_processor::remote_events::RemoteEndpoint;
 use crate::event_io_processor::scxml_event_io_processor::ScxmlEventIOProcessor;
+#[cfg(all(feature = "WebSocketEventIOProcessor", not(target_arch = "wasm32")))]
+use crate::event_io_processor::websocket::{
+    WebSocketEndpoint, WebSocketOptions, WS_PORT_OPTION, WS_TOKEN_OPTION,
+};
 use crate::event_io_processor::EventIOProcessor;
 use crate::fsm;
 use crate::fsm::Fsm;
 use crate::fsm::{
-    parse_error_limit, Event, FinishMode, InvokeId, ParamPair, ScxmlSession, SessionId,
-    DEFAULT_ERROR_LIMIT, ERROR_LIMIT_OPTION,
+    check_datamodel, parse_error_limit, Event, FinishMode, InvokeId, ParamPair, ScxmlSession,
+    SessionId, DEFAULT_ERROR_LIMIT, ERROR_LIMIT_OPTION,
 };
+use crate::host_loop::StartQueue;
 #[cfg(feature = "xml")]
 use crate::scxml_reader;
 #[cfg(feature = "xml")]
@@ -41,7 +56,7 @@ use crate::scxml_reader::include_path_from_arguments;
 use crate::serializer::default_protocol_reader::DefaultProtocolReader;
 #[cfg(feature = "serializer")]
 use crate::serializer::fsm_reader::FsmReader;
-use crate::source_file::SourceFile;
+use crate::source_file::{name_of_file, SourceFile};
 #[cfg(feature = "Trace")]
 use crate::tracer::TraceMode;
 
@@ -61,6 +76,10 @@ pub struct ExecutorState {
     pub datamodel_options: HashMap<String, String>,
     /// See [ERROR_LIMIT_OPTION].
     pub error_limit: u32,
+    /// See [set_session_name](FsmExecutor::set_session_name).
+    session_names: HashMap<SessionId, String>,
+    /// Set if the sessions have no own threads.
+    pub(crate) host_loop: Option<StartQueue>,
 }
 
 impl Default for ExecutorState {
@@ -128,6 +147,7 @@ impl ExecutorStateArc {
         // This is also called after a panic.
         let mut state = self.arc.lock().unwrap_or_else(|e| e.into_inner());
         state.sessions.remove(&session_id);
+        state.session_names.remove(&session_id);
         self.session_removed.notify_all();
     }
 }
@@ -151,11 +171,72 @@ impl ExecutorState {
             sessions: HashMap::new(),
             datamodel_options: HashMap::new(),
             error_limit: DEFAULT_ERROR_LIMIT,
+            session_names: HashMap::new(),
+            // There are no threads in browsers. The sessions start as soon as there is a loop.
+            host_loop: cfg!(target_arch = "wasm32").then(StartQueue::default),
         }
+    }
+
+    /// Finds the active session with this name.
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    pub(crate) fn session_by_name(&self, name: &str) -> Result<SessionId, String> {
+        let mut sessions = self.sessions_by_name(name);
+        match (sessions.next(), sessions.next()) {
+            (Some(id), None) => Ok(id),
+            (None, _) => Err(format!("There is no session with the name '{}'", name)),
+            _ => Err(format!("Several sessions have the name '{}'", name)),
+        }
+    }
+
+    /// Finds all active sessions with this name.
+    #[cfg(any(feature = "WebSocketEventIOProcessor", feature = "xml"))]
+    pub(crate) fn sessions_by_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = SessionId> + 'a {
+        self.session_names
+            .iter()
+            .filter(move |(id, session_name)| {
+                *session_name == name
+                    && self
+                        .sessions
+                        .get(id)
+                        .is_some_and(|session| !session.cancel_requested.load(Ordering::Relaxed))
+            })
+            .map(|(id, _)| *id)
     }
 }
 
-/// Executed FSM in separate threads.
+/// Checks a name that is chosen for a session by the user. It can be used in addresses without any
+/// encoding.
+pub fn check_session_name(name: &str) -> Result<(), String> {
+    let is_legal = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    if name.is_empty() || !name.chars().all(is_legal) {
+        return Err(format!(
+            "Illegal name '{}', only letters, digits, '_', '-' and '.' are possible",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// Splits an argument like "bernd=light.scxml" into the name of the session and the file.\
+/// Returns no name if there is none, also if there is a file with exactly this name.
+pub fn split_session_name(argument: &str) -> (Option<&str>, &str) {
+    match argument.split_once('=') {
+        Some((name, file))
+            if !file.is_empty()
+                && check_session_name(name).is_ok()
+                && !Path::new(argument).exists() =>
+        {
+            (Some(name), file)
+        }
+        _ => (None, argument),
+    }
+}
+
+/// Executes FSMs, by default in separate threads. For sessions without threads see
+/// [HostLoop](crate::host_loop::HostLoop).\
 /// This class maintains IO Processors used by the FSMs and running sessions.
 #[derive(Clone)]
 pub struct FsmExecutor {
@@ -166,6 +247,9 @@ pub struct FsmExecutor {
     pub(crate) source_file: Option<SourceFile>,
     /// Invoked FSMs are part of the same run.
     pub(crate) run: Option<Arc<Run>>,
+    /// Invoked FSMs have the same limits.
+    #[cfg(feature = "xml")]
+    pub(crate) access_limits: AccessLimits,
 }
 
 impl FsmExecutor {
@@ -184,7 +268,15 @@ impl FsmExecutor {
             include_paths: Vec::new(),
             source_file: None,
             run: None,
+            #[cfg(feature = "xml")]
+            access_limits: AccessLimits::unlimited(),
         }
+    }
+
+    /// What the FSMs of this executor can use.
+    #[cfg(feature = "xml")]
+    pub fn access_limits(&self) -> &AccessLimits {
+        &self.access_limits
     }
 
     pub fn new_without_io_processor() -> FsmExecutor {
@@ -195,7 +287,8 @@ impl FsmExecutor {
 
     /// Creates an executor with all Event I/O Processors of the active features.\
     /// The HTTP server uses the default port. If it can't be started, this is only logged. Use
-    /// [new_with_options](Self::new_with_options) for another port or to get an error.
+    /// [new_with_options](Self::new_with_options) for another port or to get an error.\
+    /// Other programs can only answer to events, see [use_websocket](Self::use_websocket).
     pub async fn new_with_io_processor() -> FsmExecutor {
         let mut e = Self::new_empty();
         #[cfg(feature = "BasicHttpEventIOProcessor")]
@@ -209,13 +302,18 @@ impl FsmExecutor {
             e.add_processor(Box::new(processor.await));
         }
         e.add_other_processors();
+        #[cfg(all(feature = "WebSocketEventIOProcessor", not(target_arch = "wasm32")))]
+        if let Err(message) = e.use_websocket(WebSocketOptions::default()) {
+            error!("{}", message);
+        }
         e
     }
 
     /// Creates an executor with all Event I/O Processors of the active features and sets the
     /// options, see [set_global_options_from_arguments](Self::set_global_options_from_arguments).
-    /// With feature "BasicHttpEventIOProcessor", "http:port" is supported too.\
-    /// Returns an error message if the value of an option is illegal or if the HTTP server can't be
+    /// With feature "BasicHttpEventIOProcessor", "http:port" is supported too. With feature
+    /// "WebSocketEventIOProcessor" also "ws:port" and "ws:token".\
+    /// Returns an error message if the value of an option is illegal or if a server can't be
     /// started, e.g. because the port is already in use.
     pub async fn new_with_options(
         named_arguments: &HashMap<&str, String>,
@@ -239,6 +337,17 @@ impl FsmExecutor {
             e.add_processor(Box::new(processor.await?));
         }
         e.add_other_processors();
+        #[cfg(all(feature = "WebSocketEventIOProcessor", not(target_arch = "wasm32")))]
+        {
+            let result = WebSocketOptions::from_arguments(&options)
+                .and_then(|options| e.use_websocket(options));
+            if let Err(message) = result {
+                e.shutdown();
+                return Err(message);
+            }
+            options.remove(WS_PORT_OPTION);
+            options.remove(WS_TOKEN_OPTION);
+        }
         if let Err(message) = e.set_global_options(&options) {
             e.shutdown();
             return Err(message);
@@ -249,6 +358,66 @@ impl FsmExecutor {
     /// Adds all processors except HTTP.
     fn add_other_processors(&mut self) {
         self.add_processor(Box::new(ScxmlEventIOProcessor::new()));
+    }
+
+    /// Sessions can exchange events with sessions of other programs, see doc/EventProtocol.md.\
+    /// Has to be called before sessions are started. Sessions that are already active are not
+    /// affected.\
+    /// Returns the endpoint, e.g. to get the used port.
+    #[cfg(all(feature = "WebSocketEventIOProcessor", not(target_arch = "wasm32")))]
+    pub fn use_websocket(
+        &mut self,
+        options: WebSocketOptions,
+    ) -> Result<Arc<WebSocketEndpoint>, String> {
+        let endpoint = Arc::new(WebSocketEndpoint::start(options, &self.state)?);
+        self.use_endpoint(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    /// Exchanges events with the sessions of other programs by sockets of the host, e.g. of a web
+    /// page. Has to be called before the first session is started, running sessions are not
+    /// affected.
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    pub fn use_host_connections(
+        &mut self,
+        options: HostConnectionOptions,
+    ) -> Result<Arc<HostConnections>, String> {
+        let connections = Arc::new(HostConnections::new(options, &self.state)?);
+        self.use_endpoint(connections.clone());
+        Ok(connections)
+    }
+
+    #[cfg(feature = "WebSocketEventIOProcessor")]
+    fn use_endpoint(&mut self, endpoint: Arc<dyn RemoteEndpoint>) {
+        let processor: Box<dyn EventIOProcessor> =
+            Box::new(ScxmlEventIOProcessor::new_with_endpoint(endpoint));
+        let processor = Arc::new(Mutex::new(processor));
+        let mut processors = self.state.lock().unwrap().processors.clone();
+        // The state must not be locked while a processor is locked.
+        let is_scxml = |p: &Arc<Mutex<Box<dyn EventIOProcessor>>>| {
+            p.lock()
+                .unwrap()
+                .get_types()
+                .contains(&SCXML_EVENT_PROCESSOR)
+        };
+        match processors.iter().position(is_scxml) {
+            Some(index) => processors[index] = processor,
+            None => processors.push(processor),
+        }
+        self.state.lock().unwrap().processors = processors;
+    }
+
+    /// Sets the name that other programs can use to address a session, e.g. "light" for
+    /// "ws://127.0.0.1:5600/light". If several active sessions have the same name, they can't be
+    /// addressed by it.\
+    /// By default, [execute](Self::execute) uses the file name without the extension. Invoked
+    /// sessions have no name.
+    pub fn set_session_name(&self, session_id: SessionId, name: &str) {
+        let mut state = self.state.lock().unwrap();
+        // Otherwise the session has already ended.
+        if state.sessions.contains_key(&session_id) {
+            state.session_names.insert(session_id, name.to_string());
+        }
     }
 
     #[cfg(feature = "xml")]
@@ -305,10 +474,16 @@ impl FsmExecutor {
         }
     }
 
-    /// Shutdown of all FSMs and IO-Processors.
+    /// Cancels all sessions and stops the I/O-Processors. Doesn't wait for the end of the sessions.
     pub fn shutdown(&mut self) {
+        let processors = {
+            let mut state = self.state.lock().unwrap();
+            for session in state.sessions.values() {
+                session.cancel();
+            }
+            std::mem::take(&mut state.processors)
+        };
         // Don't lock a processor while the state is locked, see "start_fsm".
-        let processors = std::mem::take(&mut self.state.lock().unwrap().processors);
         for pp in processors.iter().rev() {
             pp.lock().unwrap().shutdown();
         }
@@ -321,7 +496,7 @@ impl FsmExecutor {
         actions: ActionWrapper,
         #[cfg(feature = "Trace")] trace: TraceMode,
     ) -> Result<ScxmlSession, String> {
-        self.execute_with_data(
+        let session = self.execute_with_data(
             uri,
             actions,
             &Vec::new(),
@@ -329,7 +504,9 @@ impl FsmExecutor {
             &"".to_string(),
             #[cfg(feature = "Trace")]
             trace,
-        )
+        )?;
+        self.set_session_name(session.session_id, name_of_file(uri));
+        Ok(session)
     }
 
     /// Loads and starts the specified FSM with some data set.\
@@ -344,6 +521,33 @@ impl FsmExecutor {
         invoke_id: &InvokeId,
         #[cfg(feature = "Trace")] trace: TraceMode,
     ) -> Result<ScxmlSession, String> {
+        let mut fsm = self.load(uri)?;
+        fsm.caller_invoke_id = Some(invoke_id.clone()).filter(|id| !id.is_empty());
+        fsm.parent_session_id = parent;
+        Ok(fsm::start_fsm_with_data(
+            fsm,
+            actions,
+            Box::new(self.clone()),
+            data,
+            #[cfg(feature = "Trace")]
+            trace,
+        ))
+    }
+
+    /// The sessions that are started from now on have no own threads. Returns the queue for them.
+    pub(crate) fn use_host_loop(&self) -> StartQueue {
+        let mut state = self.state.lock().unwrap();
+        state.host_loop.get_or_insert_default().clone()
+    }
+
+    /// True if the sessions have no own threads.
+    #[cfg(feature = "xml")]
+    pub(crate) fn has_host_loop(&self) -> bool {
+        self.state.lock().unwrap().host_loop.is_some()
+    }
+
+    /// Loads an FSM without starting it.
+    pub(crate) fn load(&self, uri: &str) -> Result<Box<Fsm>, String> {
         #[allow(unused_variables)]
         let extension = uri.rsplit('.').next().unwrap_or_default();
 
@@ -362,6 +566,7 @@ impl FsmExecutor {
                 uri,
                 self.source_file.as_ref(),
                 &self.include_paths,
+                &self.access_limits,
             );
         }
 
@@ -373,38 +578,35 @@ impl FsmExecutor {
             sm = self.read_binary(uri);
         }
 
-        if let Ok(ref mut fsm) = &mut sm {
-            fsm.file = Some(uri.to_string());
-        }
-
-        match sm {
-            Ok(mut fsm) => {
-                fsm.caller_invoke_id = Some(invoke_id.clone()).filter(|id| !id.is_empty());
-                fsm.parent_session_id = parent;
-                let session = fsm::start_fsm_with_data(
-                    fsm,
-                    actions,
-                    Box::new(self.clone()),
-                    data,
-                    #[cfg(feature = "Trace")]
-                    trace,
-                );
-                Ok(session)
-            }
+        sm = sm.and_then(|fsm| check_datamodel(&fsm.datamodel).map(|_| fsm));
+        match &mut sm {
+            Ok(fsm) => fsm.file = Some(uri.to_string()),
+            #[allow(unused_variables)]
             Err(message) => {
                 #[cfg(feature = "Debug")]
                 debug!("Error: {}", message);
-                Err(message)
             }
         }
+        sm
     }
 
     #[cfg(feature = "serializer")]
     fn read_binary(&self, path: &str) -> Result<Box<Fsm>, String> {
-        let file = if self.source_file.is_none() {
+        #[cfg(feature = "xml")]
+        let is_unlimited = self.access_limits == AccessLimits::unlimited();
+        #[cfg(not(feature = "xml"))]
+        let is_unlimited = true;
+        let file = if self.source_file.is_none() && is_unlimited {
             PathBuf::from(path)
         } else {
-            match SourceFile::resolve(path, self.source_file.as_ref(), true, &self.include_paths)? {
+            let containing_file = self.source_file.as_ref();
+            #[cfg(feature = "xml")]
+            let file =
+                self.access_limits
+                    .resolve(path, containing_file, true, &self.include_paths)?;
+            #[cfg(not(feature = "xml"))]
+            let file = SourceFile::resolve(path, containing_file, true, &self.include_paths)?;
+            match file {
                 SourceFile::Local(file) => file,
                 SourceFile::Package(_, name) => {
                     return Err(format!("'{}': Packages can't contain binary FSMs", name))
@@ -441,12 +643,13 @@ impl FsmExecutor {
             xml.to_string(),
             self.source_file.as_ref(),
             &self.include_paths,
+            &self.access_limits,
         );
         #[cfg(not(feature = "xml"))]
         let sm: Result<Box<Fsm>, String> =
             Err("XML is not supported, check the feature \"xml\"".to_string());
 
-        match sm {
+        match sm.and_then(|fsm| check_datamodel(&fsm.datamodel).map(|_| fsm)) {
             Ok(mut fsm) => {
                 fsm.caller_invoke_id = Some(invoke_id.clone()).filter(|id| !id.is_empty());
                 fsm.parent_session_id = parent;
@@ -524,6 +727,22 @@ impl FsmExecutor {
         !result.timed_out()
     }
 
+    #[cfg(feature = "xml")]
+    pub(crate) fn has_sessions(&self) -> bool {
+        !self.state.lock().unwrap().sessions.is_empty()
+    }
+
+    /// Waits until all sessions are ended.
+    #[cfg(feature = "xml")]
+    pub(crate) fn wait_for_all(&self) {
+        let state = self.state.lock().unwrap();
+        let _state = self
+            .state
+            .session_removed
+            .wait_while(state, |state| !state.sessions.is_empty())
+            .unwrap();
+    }
+
     /// Gets a clone of the event-sender of the session.
     pub fn get_session_sender(&self, session_id: SessionId) -> Option<Sender<Box<Event>>> {
         Some(
@@ -554,14 +773,34 @@ impl FsmExecutor {
 #[cfg(all(test, feature = "RfsmExpressionModel", feature = "xml"))]
 mod tests {
     use std::collections::HashMap;
+    #[cfg(all(feature = "RfsmExpressionModel", feature = "xml"))]
+    use std::time::{Duration, Instant};
 
     use crate::actions::ActionWrapper;
+    #[cfg(all(feature = "RfsmExpressionModel", feature = "xml"))]
+    use crate::fsm::FinishMode;
     use crate::fsm::{parse_error_limit, ERROR_LIMIT_OPTION};
-    use crate::fsm_executor::FsmExecutor;
+    use crate::fsm_executor::{split_session_name, FsmExecutor};
     use crate::scxml_reader;
     use crate::test::run_test_manual;
     #[cfg(feature = "Trace")]
     use crate::tracer::TraceMode;
+
+    #[test]
+    fn names_are_split_from_files() {
+        for (argument, expected) in [
+            ("bernd=light.scxml", (Some("bernd"), "light.scxml")),
+            ("Größe_1.b-c=a=b.scxml", (Some("Größe_1.b-c"), "a=b.scxml")),
+            ("light.scxml", (None, "light.scxml")),
+            ("=light.scxml", (None, "=light.scxml")),
+            ("bernd=", (None, "bernd=")),
+            ("C:\\a=b.scxml", (None, "C:\\a=b.scxml")),
+            ("sub/a=b.scxml", (None, "sub/a=b.scxml")),
+            ("http://h/x.scxml?a=b", (None, "http://h/x.scxml?a=b")),
+        ] {
+            assert_eq!(split_session_name(argument), expected);
+        }
+    }
 
     #[test]
     fn unsupported_files_are_reported() {
@@ -576,6 +815,42 @@ mod tests {
             panic!("The file must be rejected");
         };
         assert!(message.contains("'unknown' are not supported"), "{message}");
+    }
+
+    /// The session and its child wait for an event that never comes.
+    #[cfg(all(feature = "RfsmExpressionModel", feature = "xml"))]
+    #[test]
+    fn shutdown_cancels_all_sessions() {
+        let mut executor = FsmExecutor::new_without_io_processor();
+        executor
+            .execute_with_data_from_xml(
+                "<scxml xmlns='http://www.w3.org/2005/07/scxml' version='1.0' datamodel='rfsm-expression'>\
+                 <state id='s'><invoke type='scxml'><content>\
+                 <scxml xmlns='http://www.w3.org/2005/07/scxml' version='1.0' datamodel='rfsm-expression'>\
+                 <state id='c'/></scxml></content></invoke></state></scxml>",
+                ActionWrapper::new(),
+                &[],
+                None,
+                &String::new(),
+                FinishMode::DISPOSE,
+                #[cfg(feature = "Trace")]
+                TraceMode::NONE,
+            )
+            .unwrap();
+        let wait_for = |count: usize| {
+            let start = Instant::now();
+            while executor.state.lock().unwrap().sessions.len() != count {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "{} sessions",
+                    count
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for(2);
+        executor.clone().shutdown();
+        wait_for(0);
     }
 
     #[test]

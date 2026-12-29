@@ -144,6 +144,24 @@ impl SourceFile {
         search_working_directory: bool,
         include_paths: &[PathBuf],
     ) -> Result<SourceFile, String> {
+        Self::find(
+            path,
+            containing_file,
+            search_working_directory,
+            include_paths,
+            Path::exists,
+        )
+        .ok_or_else(|| format!("Can not resolve {:?}", path))
+    }
+
+    /// See [resolve](Self::resolve). Uses only files that are accepted by "is_usable".
+    pub(crate) fn find(
+        path: &str,
+        containing_file: Option<&SourceFile>,
+        search_working_directory: bool,
+        include_paths: &[PathBuf],
+        is_usable: impl Fn(&Path) -> bool,
+    ) -> Option<SourceFile> {
         // The path of a URL like "file:a.scxml" starts with "/".
         let relative = path.trim_start_matches(['\\', '/']);
         let mut folders: Vec<&Path> = Vec::new();
@@ -152,7 +170,7 @@ impl SourceFile {
                 let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
                 if let Some(file) = FsmPackage::join(folder, relative) {
                     if package.files.contains_key(&file) {
-                        return Ok(SourceFile::Package(package.clone(), file));
+                        return Some(SourceFile::Package(package.clone(), file));
                     }
                 }
                 folders.push(Path::new(""));
@@ -170,13 +188,22 @@ impl SourceFile {
         folders
             .iter()
             .map(|folder| folder.join(relative))
-            .find(|file| file.exists())
+            .find(|file| is_usable(file))
             .or_else(|| {
                 let absolute = Path::new(path);
-                (absolute.has_root() && absolute.exists()).then(|| absolute.to_path_buf())
+                (absolute.has_root() && is_usable(absolute)).then(|| absolute.to_path_buf())
             })
             .map(SourceFile::Local)
-            .ok_or_else(|| format!("Can not resolve {:?}", path))
+    }
+}
+
+/// Name of an FSM in addresses if it was read from a file: The file name without the extension.
+pub(crate) fn name_of_file(uri: &str) -> &str {
+    let path = uri.split(['?', '#']).next().unwrap_or_default();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    match file.rsplit_once('.') {
+        Some((name, _)) if !name.is_empty() => name,
+        _ => file,
     }
 }
 
@@ -229,5 +256,18 @@ mod tests {
         // Other files can still be used.
         assert!(matches!(find("Cargo.toml"), Ok(SourceFile::Local(_))));
         assert!(find("missing.js").is_err());
+    }
+
+    #[test]
+    fn files_have_names() {
+        for (uri, name) in [
+            ("light.scxml", "light"),
+            ("a/b\\light.v2.rfsm", "light.v2"),
+            ("https://host/x/light.scxml?a=b.c", "light"),
+            ("light", "light"),
+            (".scxml", ".scxml"),
+        ] {
+            assert_eq!(name_of_file(uri), name);
+        }
     }
 }

@@ -1038,7 +1038,8 @@ pub fn str_to_source(str: &str) -> Data {
 #[cfg(any(
     feature = "ECMAScriptModel",
     feature = "RfsmExpressionModel",
-    feature = "Trace_Records"
+    feature = "WebSocketEventIOProcessor",
+    all(feature = "Trace_Records", feature = "xml")
 ))]
 pub(crate) fn json_to_data(value: serde_json::Value, max_integer: u64) -> Data {
     match value {
@@ -1070,7 +1071,11 @@ pub(crate) fn json_to_data(value: serde_json::Value, max_integer: u64) -> Data {
 /// * Undefined elements of arrays and numbers that don't exist in JSON are replaced by null.
 ///
 /// wait - If false, the function never blocks, locked elements are replaced by a text.
-#[cfg(any(feature = "BasicHttpEventIOProcessor", feature = "Trace_Records"))]
+#[cfg(any(
+    feature = "BasicHttpEventIOProcessor",
+    feature = "WebSocketEventIOProcessor",
+    feature = "Trace_Records"
+))]
 pub(crate) fn data_to_json(data: &Data, wait: bool) -> serde_json::Value {
     use serde_json::Value;
 
