@@ -267,7 +267,7 @@ let records = history.wait_after(0, Duration::from_secs(1));
 + The factory is used for all sessions of the program, also for invoked ones. If it is set again, only sessions that are started later use the new one.
 + The trace mode has no influence. With `TraceMode::NONE`, everything is recorded, but nearly nothing is printed.
 + No server is needed to read the history.
-+ The `fsm` tool only records if the option `-trace:port` is given. In [web pages](#web-pages), recording is always active.
++ The `rufsm` tool only records if the option `-trace:port` is given. In [web pages](#web-pages), recording is always active.
 
 #### TraceServer
 
@@ -279,7 +279,7 @@ The _TraceServer_ creates no traces. It makes the structured ones available for 
 + **Control:** clients send requests to the server, e.g. to send an event to a session, to pause it or to start an uploaded FSM. The effect is
   visible in the traces.
 
-**Activation:** the server is only available with the feature `TraceServer`, and it has to be started: the `fsm` tool does this if the option
+**Activation:** the server is only available with the feature `TraceServer`, and it has to be started: the `rufsm` tool does this if the option
 `-trace:port` is given, see [README](README.md#trace-server). In your own programs, activate the [structured traces](#structured-traces) first and
 start the server with the same history. Without the factory, the server runs, but its clients see no sessions:
 
@@ -353,9 +353,9 @@ The used log level of crate "log" can be controlled by environment variable "RUS
 
 ### Manual Tests
 
-For manual testing your scxml you can use the "fsm" binary of the project.
+For manual testing your scxml you can use the "rufsm" binary of the project.
 
-`fsm MySM.scxml`
+`rufsm MySM.scxml`
 
 The scxml will be parsed and the resulting FSM will be executed. The app prompts for events that are send via the external-event-queue. Enter 'help' to display some usage
 information.
@@ -365,6 +365,6 @@ or depending on your OS, `set RUST_LOG=debug`.
 
 ### Automated Testing
 
-For automated tests the binary `test` can be used. The schema for the configuration files is _[schema/test_specification_schema.json](schema/test_specification_schema.json)_.
+For automated tests the binary `rufsm-test` can be used. The schema for the configuration files is _[schema/test_specification_schema.json](schema/test_specification_schema.json)_.
 
 For a practical application of automated testing see how the W3C tests are applied: [tests/w3c/README.md](tests/w3c/README.md).

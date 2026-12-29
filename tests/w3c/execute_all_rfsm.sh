@@ -7,7 +7,7 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 cd $SCRIPT_DIR
 echo "Working in $(pwd)"
 
-RFSM_BIN=../../target/release/test
+RFSM_BIN=../../target/release/rufsm-test
 
 echo "======================================================="
 

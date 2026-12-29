@@ -1,7 +1,7 @@
 [package]
 name = "ruFsm"
 version = "1.0.0"
-description = "A SCXML (Harel Statecharts) Implementation"
+description = "Embeddable SCXML (Harel statechart) interpreter for native programs and the browser (WebAssembly), with ECMAScript, custom actions and a trace server."
 license = "Unlicense"
 authors = ["Bernd Wengenroth"]
 keywords = ["Harel", "statechart", "SCXML", "statemachine" ]
@@ -9,22 +9,24 @@ readme = "README.md"
 repository = "https://github.com/BWeng20/ruFSM"
 publish = true
 edition = "2021"
-default-run = "fsm"
+default-run = "rufsm"
 exclude = ["/examples", "/schema", ".*", "/doc", "/tools", "/wasm", "/tests/w3c", "!/tests/w3c/README.md", "!/tests/w3c/REPORT.MD"]
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.
 
+# The names are global if installed by "cargo install".
 [[bin]]
-name = "eval"
+name = "rufsm-eval"
 path = "src/bin/eval_expression.rs"
 required-features = [ "ExpressionEngine" ]
 
 [[bin]]
-name = "fsm"
+name = "rufsm"
+path = "src/bin/fsm.rs"
 
 [[bin]]
-name = "test"
+name = "rufsm-test"
 path = "src/bin/test.rs"
 required-features = [ ]
 

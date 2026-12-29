@@ -16,10 +16,10 @@ The receiver can answer with `targetexpr="_event.origin"`.
 
 ## Usage
 
-The feature `WebSocketEventIOProcessor` is needed. With the `fsm` tool:
+The feature `WebSocketEventIOProcessor` is needed. With the `rufsm` tool:
 
 ```
-cargo run --features WebSocketEventIOProcessor --bin fsm -- -ws:port 5600 light.scxml
+cargo run --features WebSocketEventIOProcessor --bin rufsm -- -ws:port 5600 light.scxml
 ```
 
 | Option             | Description                                                                              |
@@ -59,7 +59,7 @@ FSM server.
 To use the same FSM several times, give each session its own name:
 
 ```
-fsm -ws:port 5600 bernd=light.scxml anna=light.scxml
+rufsm -ws:port 5600 bernd=light.scxml anna=light.scxml
 ```
 
 They have the addresses `ws://127.0.0.1:5600/bernd` and `ws://127.0.0.1:5600/anna`. A name can contain letters, digits, `_`, `-` and `.`.
@@ -72,7 +72,7 @@ Programs on the same computer can use domain sockets, they are faster than TCP. 
 The option `-ws:port` accepts a path if it contains a `/` or `\`:
 
 ```
-fsm -ws:port /run/user/1000/fsm.sock light.scxml
+rufsm -ws:port /run/user/1000/fsm.sock light.scxml
 ```
 
 Other FSMs reach this one by the path of the socket, followed by `:/` and the name:

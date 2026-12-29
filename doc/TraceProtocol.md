@@ -11,10 +11,10 @@ The trace server of [javaFSM](https://github.com/BWeng20/javaFSM) uses the same 
 ## Start the Server
 
 The server needs the feature `TraceServer`, which is not part of the default features, and is only started if the option `-trace:port` is given.
-With the `fsm` tool:
+With the `rufsm` tool:
 
 ```
-cargo run --features TraceServer --bin fsm -- -trace:port 4711 [[<name>=]<scxml-file> ...]
+cargo run --features TraceServer --bin rufsm -- -trace:port 4711 [[<name>=]<scxml-file> ...]
 ```
 
 Without a file, the tool waits for clients that upload and start FSMs, and runs until it is stopped. With a file, it

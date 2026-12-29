@@ -11,7 +11,7 @@ then
     exit 1
 fi
 
-RFSM_BIN=../../target/release/test
+RFSM_BIN=../../target/release/rufsm-test
 
 echo "======================================================="
 

@@ -1,6 +1,6 @@
 //! Demonstration and Test application.
 //! Usage:
-//!    rfsm \[\<name\>=\]\<scxml-file\> \[-trace flag\] \[-error:limit number\] \[-http:port number\] \[-http:timeout seconds\]
+//!    rufsm \[\<name\>=\]\<scxml-file\> \[-trace flag\] \[-error:limit number\] \[-http:port number\] \[-http:timeout seconds\]
 //!         \[-ws:port number or path of a domain socket\] \[-ws:token text\] \[-trace:port number\] \[-trace:token text\]
 //!
 //! With a name, e.g. "bernd=light.scxml", the same file can be used several times.

@@ -69,11 +69,11 @@ The [Trace Client](#trace-client) can show the FSM of the page as diagram: [star
 
 ### Standalone with Trace Client
 
-Here the `fsm` tool executes the FSM and the [Trace Client](#trace-client) shows and controls it. The client needs Java 21 or newer.
+Here the `rufsm` tool executes the FSM and the [Trace Client](#trace-client) shows and controls it. The client needs Java 21 or newer.
 
 1. Start the FSM with the [trace server](#trace-server):
    ```
-   cargo run --features TraceServer --bin fsm -- -trace:port 4711 wasm/demo/light.scxml
+   cargo run --features TraceServer --bin rufsm -- -trace:port 4711 wasm/demo/light.scxml
    ```
 2. Start the client in a second terminal, on Linux and macOS with
    ```
@@ -98,8 +98,8 @@ Here the `fsm` tool executes the FSM and the [Trace Client](#trace-client) shows
 | serializer                | Support for reading/writing FSMs in a binary property format – as an alternative to XML.                |                        | + ~ 0.16 MiB                             |
 | BasicHttpEventIOProcessor | Exchanges events by HTTP, see [Event I/O Processors](#event-io-processors).                              | rocket, ureq, url, serde_json | + ~ 6.11 MiB                             |
 | WebSocketEventIOProcessor | Exchanges events with FSMs of other programs by WebSocket or Unix domain sockets, see [Event I/O Processors](#event-io-processors). | tokio-tungstenite, serde_json, hmac, sha2, socket2 | + ~ 1.08 MiB                             |
-| json-config               | The test tool can read configurations in JSON.                                                          | serde_json             | ~ 0 MiB                                  |
-| yaml-config               | The test tool can read configurations in YAML.                                                          | yaml-rust              | ~ 0 MiB                                  |
+| json-config               | `rufsm-test` can read configurations in JSON.                                                          | serde_json             | ~ 0 MiB                                  |
+| yaml-config               | `rufsm-test` can read configurations in YAML.                                                          | yaml-rust              | ~ 0 MiB                                  |
 | EnvLog                    | Uses the `env_logger` crate as a logging backend. Otherwise, `std::println` is used.                    | env_logger             | + ~ 1.17 MiB                             |
 | Trace_Method              | Only to debug the FSM runtime itself: traces its method calls. Has to be activated explicitly.          |                        | [^2]                                     |
 | Trace_State               | Enables tracing of state changes in the FSM.                                                            |                        | [^2]                                     |
@@ -149,7 +149,7 @@ e.g. `_ioprocessors['basichttp'].location`.
 + **SCXML:** the receiver can answer with `targetexpr="_event.origin"`. In the FSM server, sessions of different [runs](SW_Design.md#packages-and-runs)
   can only reach each other by WebSocket or HTTP.
 + **WebSocket:** other programs can only send events first if the option `-ws:port` is set. In `ws://127.0.0.1:5600/light`, `light` is the file name
-  without its extension, the name of a package of the FSM server or an own name, e.g. `fsm -ws:port 5600 light=main.scxml`.
+  without its extension, the name of a package of the FSM server or an own name, e.g. `rufsm -ws:port 5600 light=main.scxml`.
   [Unix domain sockets](doc/EventProtocol.md#domain-sockets) are faster, but only work on the same computer. They are also available on Windows.
   For details see [Event Protocol](doc/EventProtocol.md).
 + **Basic HTTP:** if the feature is active, the HTTP server is always started, by default at port 5555 (see `-http:port`). It only accepts connections of the
@@ -161,14 +161,14 @@ e.g. `_ioprocessors['basichttp'].location`.
 |----------------------------|-----------------------------------------------------------------------------------------|
 | `new_without_io_processor` | Only SCXML                                                                              |
 | `new_with_io_processor`    | All of the active features, with default options                                        |
-| `new_with_options`         | All of the active features, with options like `"http:port"` and `"ws:port"`. Used by the `fsm` tool. |
+| `new_with_options`         | All of the active features, with options like `"http:port"` and `"ws:port"`. Used by the `rufsm` tool. |
 
 Own processors implement the trait [EventIOProcessor](src/event_io_processor/mod.rs) and are added by `FsmExecutor::add_processor` before the FSM is started.
 Their `get_types` returns the values of `type` that select them. In [web pages](wasm/README.md), Basic HTTP is not available.
 
 ## Program Arguments
 
-Arguments of the `fsm` tool, which executes FSMs:
+Arguments of the `rufsm` tool, which executes FSMs:
 
 | Argument                    | Description                                                                                                                                                                                                                                                                                                                                                                                                                   | Default  | Needed Feature                                        |
 |-----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------|-------------------------------------------------------|
@@ -192,8 +192,8 @@ The other programs:
 | Program        | Description                                   | Arguments                                                               |
 |----------------|-----------------------------------------------|-------------------------------------------------------------------------|
 | `scxml_to_fsm` | Converts an SCXML file to a binary file. Needs `xml` and `serializer`.| `<scxml-file> <rfsm-file>`, `-includePaths`                             |
-| `test`         | Executes tests, see [Tests](#tests).           | Test files, `-trace`, `-includePaths`, `-withoutThreads` (uses a `HostLoop`) |
-| `eval`         | Evaluates expressions of the expression language. Needs `ExpressionEngine`. | `<expression> ...`, there are no options                            |
+| `rufsm-test`   | Executes tests, see [Tests](#tests).           | Test files, `-trace`, `-includePaths`, `-withoutThreads` (uses a `HostLoop`) |
+| `rufsm-eval`   | Evaluates expressions of the expression language. Needs `ExpressionEngine`. | `<expression> ...`, there are no options                            |
 
 ## About SCXML Files
 
@@ -214,10 +214,10 @@ With the trace server, clients can monitor and control running FSMs, see [Trace 
 two things are needed:
 
 1. **Build with the feature `TraceServer`.** It is not part of the default features. Without it, the tool reports `Unknown option '-trace:port'`.
-2. **Start the `fsm` tool with the option `-trace:port <number>`.** Without this option, no server is started.
+2. **Start the `rufsm` tool with the option `-trace:port <number>`.** Without this option, no server is started.
 
 ```
-cargo run --features TraceServer --bin fsm -- -trace:port 4711 light.scxml
+cargo run --features TraceServer --bin rufsm -- -trace:port 4711 light.scxml
 ```
 
 Now a client, e.g. the [Trace Client](#trace-client), can connect to `127.0.0.1:4711`. The option `-trace` is not needed, it only selects what is printed.
@@ -225,7 +225,7 @@ Now a client, e.g. the [Trace Client](#trace-client), can connect to `127.0.0.1:
 Clients can also upload and start FSMs. So without a file, the tool works as an FSM server and waits for clients:
 
 ```
-cargo run --features TraceServer --bin fsm -- -trace:port 4711
+cargo run --features TraceServer --bin rufsm -- -trace:port 4711
 ```
 
 In your own programs, start it by `TraceServer::start`, see [SW Design](SW_Design.md#traceserver). To upload and start FSMs, it needs an

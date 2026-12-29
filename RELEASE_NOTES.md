@@ -23,7 +23,7 @@ The first release of ruFSM, an interpreter for SCXML state machines (Harel state
 
 ### Tools
 
-+ `fsm` executes FSMs. With the [Trace Server](README.md#trace-server), clients can monitor and control them. Files, web addresses and other programs
++ `rufsm` executes FSMs. With the [Trace Server](README.md#trace-server), clients can monitor and control them. Files, web addresses and other programs
   that uploaded FSMs can use are limited.
 + `scxml_to_fsm` converts SCXML files to the binary format.
 + The [Trace Client](README.md#trace-client) of javaFSM shows and controls the FSMs, it is a separate download. It needs Java 21 or newer.

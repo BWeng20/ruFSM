@@ -1,6 +1,6 @@
 //! Demonstration and Test of ruFsm-Expressions.
 //! Usage:
-//!    eval \<expressions\>
+//!    rufsm-eval \<expressions\>
 //!
 //! Each argument is an expression, there are no options. So expressions can start with "-".
 
