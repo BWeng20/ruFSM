@@ -1,4 +1,5 @@
 tests/w3c/transform_tests_to_rfsm_expression.sh text eol=lf
 tests/w3c/execute_all_rfsm_expression.sh text eol=lf
 tests/w3c/confRExp.xsl text eol=lf
+tools/trace-client.sh text eol=lf
 *.rfsm binary

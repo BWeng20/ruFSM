@@ -64,8 +64,8 @@ The [demo page](wasm/demo/index.html) executes the FSM inside the browser, by We
 The page shows the active states and the traces, and has a button for each event of the FSM. You can also evaluate expressions,
 e.g. `cars + rounds`. To try your own FSM, change the SCXML text and press "Start" again.
 
-The [Trace Client](#trace-client) can show the FSM of the page as diagram: [download](https://github.com/BWeng20/javaFSM/releases/download/v1.0.0/fsm-trace-client.jar)
-it, start it by `java -jar fsm-trace-client.jar`, press "Wait for a browser", then "Connect" in the page.
+The [Trace Client](#trace-client) can show the FSM of the page as diagram: [start it](#trace-client) without an address, press
+"Wait for a browser", then "Connect" in the page.
 
 ### Standalone with Trace Client
 
@@ -75,10 +75,15 @@ Here the `fsm` tool executes the FSM and the [Trace Client](#trace-client) shows
    ```
    cargo run --features TraceServer --bin fsm -- -trace:port 4711 wasm/demo/light.scxml
    ```
-2. Download [fsm-trace-client.jar](https://github.com/BWeng20/javaFSM/releases/download/v1.0.0/fsm-trace-client.jar) and start it in a second terminal:
+2. Start the client in a second terminal, on Linux and macOS with
    ```
-   java -jar fsm-trace-client.jar 127.0.0.1:4711
+   tools/trace-client.sh 127.0.0.1:4711
    ```
+   and on Windows with
+   ```
+   powershell -ExecutionPolicy Bypass -File tools/trace-client.ps1 127.0.0.1:4711
+   ```
+   The scripts download the client at the first start.
 3. Enter `switch` as event and press "Send". The diagram shows how the active state changes.
 
 "Pause" and "Step" execute the FSM step by step, and "Evaluate" shows the data, e.g. `cars`. With "Upload..." you can start your own FSMs.
@@ -247,12 +252,21 @@ The FSMs of a [web page](wasm/README.md) have no limits, except those of the bro
 ### Trace Client
 
 The Trace Client of [javaFSM](https://github.com/BWeng20/javaFSM) provides a user interface for the [trace server](#trace-server).
-Download [fsm-trace-client.jar](https://github.com/BWeng20/javaFSM/releases/download/v1.0.0/fsm-trace-client.jar)
-from the release of javaFSM. It needs Java 21 or newer:
+It needs Java 21 or newer. Start it on Linux and macOS with
 
 ```
-java -jar fsm-trace-client.jar 127.0.0.1:4711
+tools/trace-client.sh 127.0.0.1:4711
 ```
+
+and on Windows with
+
+```
+powershell -ExecutionPolicy Bypass -File tools/trace-client.ps1 127.0.0.1:4711
+```
+
+The scripts check the Java version (`JAVA_HOME` first, then the path) and download the client from the release of javaFSM to the folder `tools`
+if it is missing. You can also [download](https://github.com/BWeng20/javaFSM/releases/download/v1.0.0/fsm-trace-client.jar) it yourself and
+start it with `java -jar fsm-trace-client.jar 127.0.0.1:4711`.
 
 The address is optional, it can also be entered in the window, together with the token if the server needs one. The client
 

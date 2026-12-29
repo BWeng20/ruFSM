@@ -15,3 +15,5 @@
 /tests/w3c/rfsm/
 /tests/w3c/rfsm_logs/
 /.run/
+/tools/*.jar
+/tools/*.part
