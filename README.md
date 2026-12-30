@@ -12,11 +12,12 @@ FSMs can also be executed inside a web page by WebAssembly, see [wasm](wasm/READ
 
 For a Java version of the same implementation see [javaFSM](https://github.com/BWeng20/javaFSM).<br>
 Both versions have the same features and API and can in fact work together.\
-The editor and trace client of javaFSM is included in this project as JAR, see [Trace Client](#trace-client).
+The [Trace Client](#trace-client) of javaFSM, which also contains its editor, can be used with this project.
 
 
 <!-- TOC -->
 ### Content
+* [Installation](#installation)
 * [Demonstration](#demonstration)
   * [Web Page](#web-page)
   * [Standalone with Trace Client](#standalone-with-trace-client)
@@ -33,6 +34,26 @@ The editor and trace client of javaFSM is included in this project as JAR, see [
   * [Custom Actions](#custom-actions)
 * [Tests](#tests)
 <!-- TOC -->
+
+## Installation
+
+To use the library in your own program, add the [crate](https://crates.io/crates/ruFsm) to your project:
+
+```
+cargo add ruFsm
+```
+
+In the code, the library is called `rufsm`, see [How To Use](#how-to-use) and the [API documentation](https://docs.rs/ruFsm).
+Optional parts are activated by [features](#crate-features).
+
+To execute SCXML files without an own program, install the tool `rufsm`, here with the [trace server](#trace-server):
+
+```
+cargo install ruFsm --bin rufsm --features TraceServer
+rufsm -trace:port 4711 light.scxml
+```
+
+All arguments and the other programs are described in [Program Arguments](#program-arguments).
 
 ## Demonstration
 
