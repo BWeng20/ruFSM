@@ -1,5 +1,9 @@
 # Release Notes
 
+## 1.0.1
+
++ The README describes the [installation](README.md#installation) from crates.io.
+
 ## 1.0.0
 
 The first release of ruFSM, an interpreter for SCXML state machines (Harel statecharts) in Rust.

@@ -1,6 +1,6 @@
 [package]
 name = "ruFsm"
-version = "1.0.0"
+version = "1.0.1-alpha"
 description = "Embeddable SCXML (Harel statechart) interpreter for native programs and the browser (WebAssembly), with ECMAScript, custom actions and a trace server."
 license = "Unlicense"
 authors = ["Bernd Wengenroth"]
