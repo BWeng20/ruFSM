@@ -3,6 +3,7 @@
 ## 1.0.1
 
 + The README describes the [installation](README.md#installation) from crates.io.
++ If a history without default transition is entered and its state was not active before, the message of the panic names the history.
 
 ## 1.0.0
 

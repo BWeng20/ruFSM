@@ -3283,8 +3283,7 @@ impl Fsm {
                     );
                 }
             } else {
-                // A history state have exactly one transition which specified the default history configuration.
-                let defaultTransition = self.get_transition_by_id(*state.transitions.head());
+                let defaultTransition = self.get_default_transition(state);
                 defaultHistoryContent.put(state.parent, &defaultTransition.content);
                 for s in &defaultTransition.target {
                     self.addDescendantStatesToEnter(
@@ -3551,11 +3550,9 @@ impl Fsm {
                     targets.union(get_global_s!(datamodel).historyValue.get(*sid));
                 } else {
                     let s = self.get_state_by_id(*sid);
-                    // History states have exactly one "transition"
-                    targets.union(&self.getEffectiveTargetStates(
-                        datamodel,
-                        self.get_transition_by_id(*s.transitions.head()),
-                    ));
+                    targets.union(
+                        &self.getEffectiveTargetStates(datamodel, self.get_default_transition(s)),
+                    );
                 }
             } else {
                 targets.add(*sid);
@@ -3570,6 +3567,21 @@ impl Fsm {
             );
         }
         targets
+    }
+
+    /// Gets the transition of a history state that specifies the default history configuration.\
+    /// The W3C requires exactly one. As it is not needed if there is a stored configuration,
+    /// documents without it are accepted until the default is really needed. Then the session ends
+    /// with a panic whose message is meant for the author of the document.
+    fn get_default_transition(&self, history: &State) -> &Transition {
+        match history.transitions.data.first() {
+            Some(id) => self.get_transition_by_id(*id),
+            None => panic!(
+                "History '{}' has no default transition, but state '{}' was not active before",
+                history.name,
+                self.get_state_by_id(history.parent).name
+            ),
+        }
     }
 
     /// *W3C says*:
